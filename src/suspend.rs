@@ -614,6 +614,47 @@ pub fn restore(names: &[String], all: bool, tabs: bool) -> Result<()> {
     Ok(())
 }
 
+/// `ccfarm restart`: suspends each session (unless it already is) and
+/// starts it again, resuming its conversation; busy ones are left alone
+/// unless `force`. `fork` resumes a copy of the conversation instead (same
+/// history, new session id), which reloads what Claude Code keeps per id,
+/// such as a claude.ai connector's tool list.
+pub fn restart(names: &[String], force: bool, fork: bool) -> Result<()> {
+    if names.is_empty() {
+        bail!("name the sessions to restart");
+    }
+    let farm = farm()?;
+    let caller = tmux::caller_window();
+    let parents = parents();
+    let targets: Vec<&(Session, Pane)> = names.iter().map(|n| pick(&farm, n)).collect::<Result<_>>()?;
+    for (s, p) in targets {
+        if caller.as_deref() == Some(p.window_id.as_str()) {
+            println!("{}: that is this session; not restarting it.", s.name);
+            continue;
+        }
+        if !is_suspended(p) {
+            if let Some(why) = busy_reason(s, p).filter(|_| !force) {
+                println!("{}: busy ({}), left alone (--force to restart it anyway).", s.name, why);
+                continue;
+            }
+            park(s, p, &parents)?;
+        }
+        if fork {
+            std::fs::create_dir_all(crate::paths::state_dir())?;
+            std::fs::write(crate::keepalive::fork_flag(&s.dir, &s.name), "")?;
+        }
+        tmux::respawn_pane(&p.window_id, &crate::keepalive_command(s))?;
+        mark(&s.window, false);
+        println!("{}: restarted{}.", s.name, if fork { " as a copy of its conversation" } else { "" });
+        if crate::ui::desktop() {
+            if let Some(term) = crate::ui::detect_terminal() {
+                crate::ui::open_tabs(&term, &[crate::ui::Tab { title: s.name.clone(), window: s.window.clone() }]);
+            }
+        }
+    }
+    Ok(())
+}
+
 // ===================================================================
 // mem-watch: automatic suspension
 // ===================================================================

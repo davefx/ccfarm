@@ -79,6 +79,17 @@ enum Cmd {
         #[arg(long)]
         force: bool,
     },
+    /// Suspend sessions and start them again, resuming their conversation
+    Restart {
+        /// Sessions to restart
+        names: Vec<String>,
+        /// Restart busy sessions too, interrupting what they are doing
+        #[arg(long)]
+        force: bool,
+        /// Resume a copy of the conversation (same history, new session id): reloads what Claude Code ties to the id, such as a connector's tool list
+        #[arg(long)]
+        fork: bool,
+    },
     /// Bring suspended sessions back, resuming their conversation
     Restore {
         /// Sessions to restore
@@ -166,6 +177,7 @@ fn execute(cmd: Cmd) -> Result<()> {
         Cmd::Stop { name } => stop(&name),
         Cmd::Suspend { names, idle, force } => suspend::suspend(&names, idle, force),
         Cmd::Restore { names, all } => suspend::restore(&names, all, true),
+        Cmd::Restart { names, force, fork } => suspend::restart(&names, force, fork),
         Cmd::Parked { name } => suspend::parked(&name),
         Cmd::Leftovers => suspend::leftovers(),
         Cmd::Keep { key } => suspend::keep(&key),

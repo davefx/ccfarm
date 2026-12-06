@@ -8,6 +8,37 @@ use std::time::{Duration, Instant};
 
 /// Mark meaning "this session already exists on disk", so we know whether
 /// to create it (`claude -n`) or resume it (`claude --resume`).
+/// A one-shot request (`ccfarm restart --fork`) to start the session next
+/// time as a copy of its conversation (`--fork-session`): same history, a
+/// new session id. Claude Code ties some state to the id, such as the tool
+/// list a claude.ai connector gave the conversation when it first loaded
+/// it, which survives restarts and reconnecting the connector.
+pub fn fork_flag(dir: &Path, name: &str) -> PathBuf {
+    let mut p = marker(dir, name).into_os_string();
+    p.push(".fork");
+    PathBuf::from(p)
+}
+
+/// The arguments for `claude`: resume the conversation `found` (by id),
+/// or by name when there is a mark of one but no transcript, or create it.
+/// `fork` resumes a copy of it instead; only by id, the only sure way.
+fn claude_args(found: Option<&str>, resume: bool, name: &str, model: Option<&str>, fork: bool) -> Vec<String> {
+    let mut args: Vec<String> = match found {
+        Some(id) if fork => vec!["--resume".into(), id.into(), "--fork-session".into()],
+        Some(id) => vec!["--resume".into(), id.into()],
+        None if resume => vec!["--resume".into(), name.into()],
+        None => vec!["-n".into(), name.into()],
+    };
+    // Passed through untouched: `claude --model` takes an alias ("opus")
+    // or a full id ("claude-opus-4-8"), and which names are valid is for
+    // Claude Code to decide. Absent means Claude Code picks its default.
+    if let Some(m) = model {
+        args.push("--model".into());
+        args.push(m.into());
+    }
+    args
+}
+
 fn marker(dir: &Path, name: &str) -> PathBuf {
     let key: String = format!("{}#{}", dir.display(), name)
         .chars()
@@ -70,18 +101,15 @@ pub fn run(dir: &Path, name: &str, model: Option<&str>) -> Result<()> {
         // fallback when no transcript is found.
         let found = transcripts::find_session(&cwd, name, &failed);
         let resume = found.is_some() || marker.exists();
-        let mut args: Vec<String> = match &found {
-            Some(id) => vec!["--resume".into(), id.clone()],
-            None if resume => vec!["--resume".into(), name.into()],
-            None => vec!["-n".into(), name.into()],
-        };
-        // Passed through untouched: `claude --model` takes an alias ("opus")
-        // or a full id ("claude-opus-4-8"), and which names are valid is for
-        // Claude Code to decide. Absent means Claude Code picks its default.
-        if let Some(m) = model {
-            args.push("--model".into());
-            args.push(m.into());
+        // A fork is asked for once: the copy carries the session's name, so
+        // later starts resume it like any other.
+        let flag = fork_flag(dir, name);
+        let fork = found.is_some() && flag.exists();
+        if fork {
+            let _ = std::fs::remove_file(&flag);
+            println!("[ccfarm] '{}': starting as a copy of its conversation (new session id).", name);
         }
+        let args = claude_args(found.as_deref(), resume, name, model, fork);
 
         let start = Instant::now();
         // Force session persistence on every start and restart, so Remote
@@ -148,5 +176,41 @@ pub fn run(dir: &Path, name: &str, model: Option<&str>) -> Result<()> {
             println!("[ccfarm] Stopped. Run 'exit' to close the window.");
             shell();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resumes_by_id() {
+        assert_eq!(claude_args(Some("abc"), true, "laudanza", None, false), vec!["--resume", "abc"]);
+    }
+
+    #[test]
+    fn a_fork_resumes_a_copy_by_id() {
+        assert_eq!(claude_args(Some("abc"), true, "laudanza", None, true), vec!["--resume", "abc", "--fork-session"]);
+    }
+
+    #[test]
+    fn without_an_id_there_is_no_fork() {
+        assert_eq!(claude_args(None, true, "laudanza", None, true), vec!["--resume", "laudanza"]);
+        assert_eq!(claude_args(None, false, "laudanza", None, true), vec!["-n", "laudanza"]);
+    }
+
+    #[test]
+    fn the_model_goes_last() {
+        assert_eq!(
+            claude_args(Some("abc"), true, "x", Some("opus"), true),
+            vec!["--resume", "abc", "--fork-session", "--model", "opus"]
+        );
+    }
+
+    #[test]
+    fn the_fork_request_is_its_own_file() {
+        let d = Path::new("/home/u/p");
+        assert_ne!(fork_flag(d, "x"), marker(d, "x"));
+        assert!(fork_flag(d, "x").to_string_lossy().ends_with(".fork"));
     }
 }
