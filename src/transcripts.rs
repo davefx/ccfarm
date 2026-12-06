@@ -165,7 +165,7 @@ pub struct Activity {
 }
 
 /// Seconds since the epoch of an RFC 3339 UTC stamp ("2026-10-18T04:17:56.123Z").
-fn parse_stamp(s: &str) -> Option<SystemTime> {
+pub(crate) fn parse_stamp(s: &str) -> Option<SystemTime> {
     let n = |a: usize, b: usize| s.get(a..b)?.parse::<i64>().ok();
     let (y, m, d) = (n(0, 4)?, n(5, 7)?, n(8, 10)?);
     let (hh, mm, ss) = (n(11, 13)?, n(14, 16)?, n(17, 19)?);

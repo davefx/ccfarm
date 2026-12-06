@@ -173,7 +173,8 @@ window; the conversation is already on disk. Restoring resumes it by id.
 | `ccfarm suspend <name>...` | Suspends those sessions |
 | `ccfarm suspend --idle` | Suspends every idle session |
 | `ccfarm restore <name>...` / `--all` | Brings them back |
-| `ccfarm shells` | The background shells (Bash tool tasks) each running session has alive: pid, age and command, oldest first |
+| `ccfarm leftovers` | What each session has left running: background shells, processes detached from it (test servers, headless browsers…) and docker containers of its folder, with their age and the key `keep` takes |
+| `ccfarm keep <key>` | Never ask about that leftover again (one that must stay up) |
 | `ccfarm send <name> "<text>"` | Gives a session an order, waking it up first if needed; from another session, it says who sends it (`--as-user` to relay your words). A busy session gets it queued: `send` returns within a few seconds either way |
 
 Busy sessions are left alone unless you pass `--force`, and a session
@@ -239,13 +240,21 @@ resuming also touches), the session's start or restore, and the last key
 pressed in a tab showing it — reading or scrolling counts as using it. A
 session just started or restored also gets ten minutes of grace.
 
-Once an hour, mem-watch also looks for forgotten background shells (a
-preview server, a headless browser, a wait loop that never ends): when a
-session has had one running for more than three hours and has not been in
-use for the last hour, it gets a message, through its outbox like any other,
-listing them and asking it to stop the ones it no longer needs. The same
-shell is asked about at most once a day (the record is in
-`~/.local/state/ccfarm/shellwatch.tsv`). `ccfarm shells` lists them at any
+Once an hour, mem-watch also looks for leftovers: things a session started
+and forgot, which keep taking memory. They are its Bash tool's background
+shells (a preview server, a wait loop that never ends), processes of yours
+left running on their own (reparented to systemd, not a service, not a
+terminal) whose working folder or command line is in the session's folder
+or its Claude scratchpad, and docker containers whose compose folder or
+bind mounts are in the session's folder (or, lacking both, whose name
+matches it). When something has been running for more than three hours and
+its session has not been in use for the last hour, the session gets a
+message, through its outbox like any other, listing them and asking it to
+stop the ones it no longer needs; a suspended session is woken for it (two
+per look at most). The same thing is asked about at most once a day (the
+record is in `~/.local/state/ccfarm/leftovers.tsv`); one that must stay up
+is kept with `ccfarm keep <key>` and never asked about again
+(`~/.local/state/ccfarm/keep.txt`). `ccfarm leftovers` lists them at any
 time.
 
 Pressure is the PSI `full` avg60 of the user's systemd manager cgroup, the

@@ -8,6 +8,7 @@
 //! on windows started by older ccfarm builds, since only tmux is involved.
 
 use crate::config::{self, Config, Session};
+use crate::leftovers as lo;
 use crate::outbox;
 use crate::transcripts;
 use crate::tmux::{self, Pane};
@@ -112,82 +113,221 @@ fn proc_start(pid: u32) -> Option<(u64, u64)> {
 }
 
 /// The Bash tool shells alive under `pid` (one per task, not its
-/// subshells), each with the key it is remembered by.
-fn live_shells(pid: u32, parents: &HashMap<u32, u32>) -> Vec<(String, crate::shellwatch::Shell)> {
+/// subshells).
+fn live_shells(pid: u32, parents: &HashMap<u32, u32>) -> Vec<lo::Leftover> {
     let mut found: Vec<(u32, String)> = Vec::new();
     let mut stack = vec![pid];
     while let Some(p) = stack.pop() {
         let cmd = std::fs::read(format!("/proc/{}/cmdline", p)).unwrap_or_default();
-        if let Some(c) = crate::shellwatch::tool_command(&String::from_utf8_lossy(&cmd)) {
+        if let Some(c) = lo::tool_command(&String::from_utf8_lossy(&cmd)) {
             found.push((p, c));
         }
         stack.extend(parents.iter().filter(|(_, pp)| **pp == p).map(|(c, _)| *c));
     }
     let pids: Vec<u32> = found.iter().map(|(p, _)| *p).collect();
-    let top = crate::shellwatch::outermost(&pids, parents);
+    let top = lo::outermost(&pids, parents);
     found
         .into_iter()
         .filter(|(p, _)| top.contains(p))
-        .filter_map(|(p, command)| {
+        .filter_map(|(p, what)| {
             let (age_secs, ticks) = proc_start(p)?;
-            Some((format!("{}:{}", p, ticks), crate::shellwatch::Shell { pid: p, age_secs, command }))
+            Some(lo::Leftover { kind: lo::Kind::Shell, id: p.to_string(), age_secs, what, key: format!("pid:{}:{}", p, ticks) })
         })
         .collect()
 }
 
-/// `ccfarm shells`: the background shells each running session has alive,
-/// oldest first.
-pub fn shells() -> Result<()> {
+/// Processes of this user left running on their own: reparented to
+/// systemd (or init) because whatever started them is gone, and not a
+/// service of their own. Each with the paths that may say whose they are:
+/// its working folder and the absolute paths in its command line.
+fn detached(parents: &HashMap<u32, u32>) -> Vec<(Vec<String>, lo::Leftover)> {
+    use std::os::unix::fs::MetadataExt;
+    let uid = unsafe { libc::getuid() };
+    let comm = |p: u32| std::fs::read_to_string(format!("/proc/{}/comm", p)).unwrap_or_default().trim().to_string();
+    let mut out = Vec::new();
+    for (&pid, &ppid) in parents {
+        if std::fs::metadata(format!("/proc/{}", pid)).map_or(true, |m| m.uid() != uid) {
+            continue;
+        }
+        if ppid != 1 && comm(ppid) != "systemd" {
+            continue;
+        }
+        // Services are no leftovers.
+        let cgroup = std::fs::read_to_string(format!("/proc/{}/cgroup", pid)).unwrap_or_default();
+        if cgroup.trim_end().ends_with(".service") {
+            continue;
+        }
+        let raw = std::fs::read(format!("/proc/{}/cmdline", pid)).unwrap_or_default();
+        let cmdline = String::from_utf8_lossy(&raw).to_string();
+        if cmdline.is_empty() || !lo::could_be_leftover(&comm(pid), &cmdline) {
+            continue;
+        }
+        let mut paths: Vec<String> = cmdline.split('\0').filter(|a| a.starts_with('/')).map(String::from).collect();
+        if let Ok(cwd) = std::fs::read_link(format!("/proc/{}/cwd", pid)) {
+            let cwd = cwd.display().to_string();
+            paths.push(cwd.trim_end_matches(" (deleted)").to_string());
+        }
+        let Some((age_secs, ticks)) = proc_start(pid) else { continue };
+        let what = lo::tool_command(&cmdline).unwrap_or_else(|| lo::one_line(&cmdline));
+        out.push((paths, lo::Leftover { kind: lo::Kind::Process, id: pid.to_string(), age_secs, what, key: format!("pid:{}:{}", pid, ticks) }));
+    }
+    out
+}
+
+/// Running docker containers, or none when docker is missing or refuses.
+fn containers() -> Vec<lo::Container> {
+    use std::process::Command;
+    let Ok(ids) = Command::new("docker").args(["ps", "-q"]).output() else { return Vec::new() };
+    let ids: Vec<String> = String::from_utf8_lossy(&ids.stdout).split_whitespace().map(String::from).collect();
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    let format = "{{.Name}}|{{.State.StartedAt}}|{{.Config.Image}}|{{index .Config.Labels \"com.docker.compose.project.working_dir\"}}|{{range .Mounts}}{{.Source}};{{end}}";
+    let Ok(out) = Command::new("docker").arg("inspect").arg("--format").arg(format).args(&ids).output() else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout).lines().filter_map(lo::parse_container).collect()
+}
+
+/// Everything each session has left running, by index into `farm`. When
+/// two sessions share a folder, a running one takes it.
+fn leftovers_of(farm: &[(Session, Pane)]) -> HashMap<usize, Vec<lo::Leftover>> {
     let parents = parents();
-    for (s, p) in farm()?.iter().filter(|(_, p)| !is_suspended(p)) {
-        let mut list: Vec<_> = live_shells(p.pid, &parents).into_iter().map(|(_, sh)| sh).collect();
+    // Running sessions first, so they win ties over suspended ones.
+    let mut order: Vec<usize> = (0..farm.len()).collect();
+    order.sort_by_key(|&i| is_suspended(&farm[i].1));
+    let dirs: Vec<String> = order.iter().map(|&i| farm[i].0.dir.display().to_string()).collect();
+    let tmp_root = format!("/tmp/claude-{}", unsafe { libc::getuid() });
+    let home = crate::paths::home().display().to_string();
+    let mut out: HashMap<usize, Vec<lo::Leftover>> = HashMap::new();
+    for (i, (_, p)) in farm.iter().enumerate() {
+        if !is_suspended(p) {
+            let shells = live_shells(p.pid, &parents);
+            if !shells.is_empty() {
+                out.entry(i).or_default().extend(shells);
+            }
+        }
+    }
+    for (paths, item) in detached(&parents) {
+        let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+        if let Some(j) = lo::owner_by_path(&refs, &dirs, &tmp_root, &home) {
+            out.entry(order[j]).or_default().push(item);
+        }
+    }
+    let now = std::time::SystemTime::now();
+    for c in containers() {
+        let mut paths: Vec<&str> = c.mounts.iter().map(String::as_str).collect();
+        if let Some(d) = &c.compose_dir {
+            paths.push(d);
+        }
+        let owner = lo::owner_by_path(&paths, &dirs, &tmp_root, &home).or_else(|| lo::owner_by_name(&c.name, &dirs));
+        let Some(j) = owner else { continue };
+        let age_secs = c.started.and_then(|t| now.duration_since(t).ok()).map_or(0, |d| d.as_secs());
+        let what = match &c.compose_dir {
+            Some(d) => format!("{} (compose in {})", c.image, d),
+            None => c.image.clone(),
+        };
+        out.entry(order[j]).or_default().push(lo::Leftover {
+            kind: lo::Kind::Container,
+            id: c.name.clone(),
+            age_secs,
+            what,
+            key: format!("container:{}", c.name),
+        });
+    }
+    out
+}
+
+fn kept_file() -> std::path::PathBuf {
+    crate::paths::state_dir().join("keep.txt")
+}
+
+/// `ccfarm leftovers`: what each session has left running (background
+/// shells, detached processes, docker containers), oldest first, with the
+/// key `ccfarm keep` takes.
+pub fn leftovers() -> Result<()> {
+    let farm = farm()?;
+    let kept = lo::parse_kept(&std::fs::read_to_string(kept_file()).unwrap_or_default());
+    let mut all = leftovers_of(&farm);
+    let mut idx: Vec<usize> = all.keys().copied().collect();
+    idx.sort_by_key(|&i| farm[i].0.name.clone());
+    for i in idx {
+        let list = all.get_mut(&i).unwrap();
         list.sort_by(|a, b| b.age_secs.cmp(&a.age_secs));
-        for sh in list {
-            println!("{:<30} {:>8} {:>7}  {}", s.name, sh.pid, crate::shellwatch::age(sh.age_secs), sh.command);
+        for it in list.iter() {
+            let kind = match it.kind {
+                lo::Kind::Shell => "shell",
+                lo::Kind::Process => "process",
+                lo::Kind::Container => "container",
+            };
+            let mark = if kept.contains(&it.key) { " (kept)" } else { "" };
+            println!("{:<28} {:<9} {:>7}  {}  [{}]{}", farm[i].0.name, kind, lo::age(it.age_secs), it.what, it.key, mark);
         }
     }
     Ok(())
 }
 
-/// mem-watch's hourly look for forgotten background shells: a session that
-/// has had some for hours, and is not in use right now, is asked (through
-/// its outbox) to stop the ones it no longer needs. Each shell at most once
-/// a day.
-fn shell_check(cfg: &Config) {
-    use crate::shellwatch::{self as sw, Shell};
-    let record = crate::paths::state_dir().join("shellwatch.tsv");
-    let mut asked = sw::parse_asked(&std::fs::read_to_string(&record).unwrap_or_default());
+/// `ccfarm keep <key>`: never ask about that thing again.
+pub fn keep(key: &str) -> Result<()> {
+    use std::io::Write;
+    if !(key.starts_with("pid:") || key.starts_with("container:")) {
+        bail!("'{}' is not a key: they look like pid:123:456 or container:<name> (see ccfarm leftovers)", key);
+    }
+    std::fs::create_dir_all(crate::paths::state_dir())?;
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(kept_file())?;
+    writeln!(f, "{}", key)?;
+    println!("{}: kept; it will not be asked about again.", key);
+    Ok(())
+}
+
+/// mem-watch's hourly look for leftovers: a session that has had some
+/// running for hours, and is not in use right now, is asked (through its
+/// outbox) to stop the ones it no longer needs. Each thing at most once a
+/// day, kept ones never. A suspended session is woken to be asked, at most
+/// MAX_WAKES per look.
+fn leftover_check(cfg: &Config) {
+    let record = crate::paths::state_dir().join("leftovers.tsv");
+    let mut asked = lo::parse_asked(&std::fs::read_to_string(&record).unwrap_or_default());
+    let kept = lo::parse_kept(&std::fs::read_to_string(kept_file()).unwrap_or_default());
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let parents = parents();
-    for (s, p) in farm_of(cfg).iter().filter(|(_, p)| !is_suspended(p)) {
-        let stale: Vec<(String, Shell)> = live_shells(p.pid, &parents)
+    let farm = farm_of(cfg);
+    let mut wakes = 0;
+    for (i, items) in leftovers_of(&farm) {
+        let (s, p) = &farm[i];
+        let stale: Vec<lo::Leftover> = items
             .into_iter()
-            .filter(|(k, sh)| sh.age_secs >= sw::STALE_SECS && sw::due(k, now, &asked))
+            .filter(|it| it.age_secs >= lo::STALE_SECS && lo::due(&it.key, now, &asked, &kept))
             .collect();
         if stale.is_empty() {
             continue;
         }
-        let quiet = activity_of(s, p)
-            .and_then(|a| a.last_message)
-            .and_then(|t| t.elapsed().ok())
-            .map_or(true, |d| d.as_secs() >= sw::QUIET_SECS);
-        if !quiet {
-            continue;
-        }
-        let shells: Vec<Shell> = stale.iter().map(|(_, sh)| sh.clone()).collect();
-        if outbox::enqueue(&s.window, &sw::message(&shells)).is_ok() {
-            let _ = start_flush(&s.window);
-            for (k, _) in &stale {
-                asked.insert(k.clone(), now);
+        if is_suspended(p) {
+            if wakes >= lo::MAX_WAKES {
+                continue;
             }
-            println!("[mem-watch] {} asked '{}' about {} forgotten background shell(s).", stamp(), s.name, shells.len());
-            outbox::log(&format!("{}: asked about {} forgotten background shell(s)", s.name, shells.len()));
+            wakes += 1;
+        } else {
+            let quiet = activity_of(s, p)
+                .and_then(|a| a.last_message)
+                .and_then(|t| t.elapsed().ok())
+                .map_or(true, |d| d.as_secs() >= lo::QUIET_SECS);
+            if !quiet {
+                continue;
+            }
+        }
+        if outbox::enqueue(&s.window, &lo::message(&stale)).is_ok() {
+            let _ = start_flush(&s.window);
+            for it in &stale {
+                asked.insert(it.key.clone(), now);
+            }
+            println!("[mem-watch] {} asked '{}' about {} leftover(s).", stamp(), s.name, stale.len());
+            outbox::log(&format!("{}: asked about {} leftover(s)", s.name, stale.len()));
         }
     }
     let _ = std::fs::create_dir_all(crate::paths::state_dir());
-    let _ = std::fs::write(&record, sw::format_asked(&asked, now));
+    let _ = std::fs::write(&record, lo::format_asked(&asked, now));
 }
 
 /// Whether the session was used in the last `secs`, judged cheaply: its
@@ -492,7 +632,7 @@ pub fn memwatch() -> ! {
     use std::time::{Duration, Instant};
     println!("[mem-watch] Suspends idle sessions under memory pressure (see [auto_suspend]).");
     let mut last_sweep = Instant::now() - Duration::from_secs(3600);
-    let every = Duration::from_secs(crate::shellwatch::EVERY_SECS);
+    let every = Duration::from_secs(lo::EVERY_SECS);
     // The first look waits ten minutes, so sessions just started settle.
     let mut last_shells = Instant::now().checked_sub(every - Duration::from_secs(600)).unwrap_or_else(Instant::now);
     loop {
@@ -505,7 +645,7 @@ pub fn memwatch() -> ! {
         };
         if last_shells.elapsed() >= every {
             last_shells = Instant::now();
-            shell_check(&cfg);
+            leftover_check(&cfg);
         }
         let a = cfg.auto_suspend.clone();
         if !a.enabled {
