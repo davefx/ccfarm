@@ -11,6 +11,7 @@ mod keepalive;
 mod outbox;
 mod paths;
 mod rcwatch;
+mod shellwatch;
 mod suspend;
 mod tmux;
 mod transcripts;
@@ -127,6 +128,8 @@ enum Cmd {
     /// (internal) Waiting screen of a suspended session
     #[command(hide = true)]
     Parked { name: String },
+    /// Background shells each session has left running, oldest first
+    Shells,
     /// (internal) Automatic suspension under memory pressure
     #[command(hide = true)]
     Memwatch,
@@ -161,6 +164,7 @@ fn execute(cmd: Cmd) -> Result<()> {
         Cmd::Suspend { names, idle, force } => suspend::suspend(&names, idle, force),
         Cmd::Restore { names, all } => suspend::restore(&names, all, true),
         Cmd::Parked { name } => suspend::parked(&name),
+        Cmd::Shells => suspend::shells(),
         Cmd::Memwatch => suspend::memwatch(),
         Cmd::Send { name, text, as_user } => suspend::send(&name, &text, as_user),
         Cmd::Hook(HookCmd::SessionStart) => suspend::session_start_hook(),

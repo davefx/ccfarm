@@ -173,6 +173,7 @@ window; the conversation is already on disk. Restoring resumes it by id.
 | `ccfarm suspend <name>...` | Suspends those sessions |
 | `ccfarm suspend --idle` | Suspends every idle session |
 | `ccfarm restore <name>...` / `--all` | Brings them back |
+| `ccfarm shells` | The background shells (Bash tool tasks) each running session has alive: pid, age and command, oldest first |
 | `ccfarm send <name> "<text>"` | Gives a session an order, waking it up first if needed; from another session, it says who sends it (`--as-user` to relay your words). A busy session gets it queued: `send` returns within a few seconds either way |
 
 Busy sessions are left alone unless you pass `--force`, and a session
@@ -237,6 +238,15 @@ conversation's last message (not the transcript's modification time, which
 resuming also touches), the session's start or restore, and the last key
 pressed in a tab showing it — reading or scrolling counts as using it. A
 session just started or restored also gets ten minutes of grace.
+
+Once an hour, mem-watch also looks for forgotten background shells (a
+preview server, a headless browser, a wait loop that never ends): when a
+session has had one running for more than three hours and has not been in
+use for the last hour, it gets a message, through its outbox like any other,
+listing them and asking it to stop the ones it no longer needs. The same
+shell is asked about at most once a day (the record is in
+`~/.local/state/ccfarm/shellwatch.tsv`). `ccfarm shells` lists them at any
+time.
 
 Pressure is the PSI `full` avg60 of the user's systemd manager cgroup, the
 cgroup systemd-oomd watches (it acts at 50 % for 20 s). The 60-second

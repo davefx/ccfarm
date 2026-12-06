@@ -98,6 +98,98 @@ fn tool_shells(pid: u32) -> usize {
     count
 }
 
+/// Seconds since `pid` started and its start time in clock ticks since boot
+/// (with the pid, a key no later process shares), from /proc.
+fn proc_start(pid: u32) -> Option<(u64, u64)> {
+    let stat = std::fs::read_to_string(format!("/proc/{}/stat", pid)).ok()?;
+    // Fields resume after the last ')': state is the 3rd, starttime the 22nd.
+    let rest = stat.rsplit_once(')')?.1;
+    let ticks: u64 = rest.split_whitespace().nth(19)?.parse().ok()?;
+    let uptime: f64 = std::fs::read_to_string("/proc/uptime").ok()?.split_whitespace().next()?.parse().ok()?;
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    let hz = if hz > 0 { hz as u64 } else { 100 };
+    Some(((uptime as u64).saturating_sub(ticks / hz), ticks))
+}
+
+/// The Bash tool shells alive under `pid` (one per task, not its
+/// subshells), each with the key it is remembered by.
+fn live_shells(pid: u32, parents: &HashMap<u32, u32>) -> Vec<(String, crate::shellwatch::Shell)> {
+    let mut found: Vec<(u32, String)> = Vec::new();
+    let mut stack = vec![pid];
+    while let Some(p) = stack.pop() {
+        let cmd = std::fs::read(format!("/proc/{}/cmdline", p)).unwrap_or_default();
+        if let Some(c) = crate::shellwatch::tool_command(&String::from_utf8_lossy(&cmd)) {
+            found.push((p, c));
+        }
+        stack.extend(parents.iter().filter(|(_, pp)| **pp == p).map(|(c, _)| *c));
+    }
+    let pids: Vec<u32> = found.iter().map(|(p, _)| *p).collect();
+    let top = crate::shellwatch::outermost(&pids, parents);
+    found
+        .into_iter()
+        .filter(|(p, _)| top.contains(p))
+        .filter_map(|(p, command)| {
+            let (age_secs, ticks) = proc_start(p)?;
+            Some((format!("{}:{}", p, ticks), crate::shellwatch::Shell { pid: p, age_secs, command }))
+        })
+        .collect()
+}
+
+/// `ccfarm shells`: the background shells each running session has alive,
+/// oldest first.
+pub fn shells() -> Result<()> {
+    let parents = parents();
+    for (s, p) in farm()?.iter().filter(|(_, p)| !is_suspended(p)) {
+        let mut list: Vec<_> = live_shells(p.pid, &parents).into_iter().map(|(_, sh)| sh).collect();
+        list.sort_by(|a, b| b.age_secs.cmp(&a.age_secs));
+        for sh in list {
+            println!("{:<30} {:>8} {:>7}  {}", s.name, sh.pid, crate::shellwatch::age(sh.age_secs), sh.command);
+        }
+    }
+    Ok(())
+}
+
+/// mem-watch's hourly look for forgotten background shells: a session that
+/// has had some for hours, and is not in use right now, is asked (through
+/// its outbox) to stop the ones it no longer needs. Each shell at most once
+/// a day.
+fn shell_check(cfg: &Config) {
+    use crate::shellwatch::{self as sw, Shell};
+    let record = crate::paths::state_dir().join("shellwatch.tsv");
+    let mut asked = sw::parse_asked(&std::fs::read_to_string(&record).unwrap_or_default());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let parents = parents();
+    for (s, p) in farm_of(cfg).iter().filter(|(_, p)| !is_suspended(p)) {
+        let stale: Vec<(String, Shell)> = live_shells(p.pid, &parents)
+            .into_iter()
+            .filter(|(k, sh)| sh.age_secs >= sw::STALE_SECS && sw::due(k, now, &asked))
+            .collect();
+        if stale.is_empty() {
+            continue;
+        }
+        let quiet = activity_of(s, p)
+            .and_then(|a| a.last_message)
+            .and_then(|t| t.elapsed().ok())
+            .map_or(true, |d| d.as_secs() >= sw::QUIET_SECS);
+        if !quiet {
+            continue;
+        }
+        let shells: Vec<Shell> = stale.iter().map(|(_, sh)| sh.clone()).collect();
+        if outbox::enqueue(&s.window, &sw::message(&shells)).is_ok() {
+            let _ = start_flush(&s.window);
+            for (k, _) in &stale {
+                asked.insert(k.clone(), now);
+            }
+            println!("[mem-watch] {} asked '{}' about {} forgotten background shell(s).", stamp(), s.name, shells.len());
+            outbox::log(&format!("{}: asked about {} forgotten background shell(s)", s.name, shells.len()));
+        }
+    }
+    let _ = std::fs::create_dir_all(crate::paths::state_dir());
+    let _ = std::fs::write(&record, sw::format_asked(&asked, now));
+}
+
 /// Whether the session was used in the last `secs`, judged cheaply: its
 /// claude started then, a key was pressed in a tab showing it, or one of its
 /// folder's transcripts was written then. Any of these means it cannot have
@@ -400,6 +492,9 @@ pub fn memwatch() -> ! {
     use std::time::{Duration, Instant};
     println!("[mem-watch] Suspends idle sessions under memory pressure (see [auto_suspend]).");
     let mut last_sweep = Instant::now() - Duration::from_secs(3600);
+    let every = Duration::from_secs(crate::shellwatch::EVERY_SECS);
+    // The first look waits ten minutes, so sessions just started settle.
+    let mut last_shells = Instant::now().checked_sub(every - Duration::from_secs(600)).unwrap_or_else(Instant::now);
     loop {
         let cfg = match Config::load(None) {
             Ok(c) => c,
@@ -408,6 +503,10 @@ pub fn memwatch() -> ! {
                 continue;
             }
         };
+        if last_shells.elapsed() >= every {
+            last_shells = Instant::now();
+            shell_check(&cfg);
+        }
         let a = cfg.auto_suspend.clone();
         if !a.enabled {
             std::thread::sleep(Duration::from_secs(30));
