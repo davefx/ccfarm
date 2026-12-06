@@ -187,6 +187,11 @@ never suspends itself. Busy means any of:
   a `ScheduleWakeup` still to fire, or a turn left unanswered in the last
   six hours.
 
+Background shells and tasks (on screen or in the transcript) only count
+while the conversation is live: once nothing has been written to it for six
+hours, they are taken for leftovers (a forgotten preview server, a wait loop
+that never ends) and no longer keep the session busy.
+
 The screen checks depend on Claude Code's wording, like rc-watch; the
 transcript ones on its record format.
 

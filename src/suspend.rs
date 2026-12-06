@@ -27,6 +27,8 @@ fn is_suspended(p: &Pane) -> bool {
 /// turn left unanswered), which also covers work that leaves no trace on
 /// screen.
 fn busy_reason(s: &Session, p: &Pane) -> Option<String> {
+    let a = activity_of(s, p);
+    let live = shells_matter(a.as_ref().and_then(|a| a.last_message), std::time::SystemTime::now());
     if let Some(text) = tmux::capture_pane(&p.window_id, 0) {
         // A permission prompt or a question waits for you with no
         // "esc to interrupt" on screen.
@@ -39,15 +41,15 @@ fn busy_reason(s: &Session, p: &Pane) -> Option<String> {
                 return Some("working".into());
             }
             let words: Vec<&str> = l.split(|c: char| c.is_whitespace() || c == '·' || c == ',').filter(|w| !w.is_empty()).collect();
-            if words.windows(2).any(|w| w[0].parse::<u32>().map_or(false, |n| n > 0) && w[1].starts_with("shell")) {
+            if live && words.windows(2).any(|w| w[0].parse::<u32>().map_or(false, |n| n > 0) && w[1].starts_with("shell")) {
                 return Some("background shells".into());
             }
         }
     }
-    let a = activity_of(s, p)?;
+    let a = a?;
     // A shell or monitor that died or timed out may never report back:
     // only one with a live process counts.
-    if !a.pending_tasks.is_empty() && tool_shells(p.pid) > 0 {
+    if live && !a.pending_tasks.is_empty() && tool_shells(p.pid) > 0 {
         return Some(format!("{} background task(s)", a.pending_tasks.len()));
     }
     if !a.pending_agents.is_empty() {
@@ -61,6 +63,19 @@ fn busy_reason(s: &Session, p: &Pane) -> Option<String> {
         return Some("turn unfinished".into());
     }
     None
+}
+
+/// How long a conversation may stay silent before the background shells it
+/// left running stop counting as work: a forgotten preview server or a
+/// wait loop that never ends would otherwise keep the session "busy" for
+/// days, beyond the reach of suspend and restart.
+const STALE_SHELLS: Duration = Duration::from_secs(6 * 3600);
+
+/// Whether background shells and tasks still keep the session busy, given
+/// the last message in its transcript. With no transcript to go by they
+/// do, to stay on the safe side.
+fn shells_matter(last_message: Option<std::time::SystemTime>, now: std::time::SystemTime) -> bool {
+    last_message.map_or(true, |t| now.duration_since(t).map_or(true, |d| d < STALE_SHELLS))
 }
 
 fn is_busy(s: &Session, p: &Pane) -> bool {
@@ -823,6 +838,27 @@ pub fn parked(name: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::unsent;
+
+    #[test]
+    fn background_shells_count_while_the_conversation_is_live() {
+        let now = std::time::SystemTime::now();
+        let ago = |h: u64| Some(now - std::time::Duration::from_secs(h * 3600));
+        assert!(super::shells_matter(ago(0), now));
+        assert!(super::shells_matter(ago(5), now));
+    }
+
+    #[test]
+    fn background_shells_left_behind_for_hours_do_not_count() {
+        let now = std::time::SystemTime::now();
+        let ago = |h: u64| Some(now - std::time::Duration::from_secs(h * 3600));
+        assert!(!super::shells_matter(ago(7), now));
+        assert!(!super::shells_matter(ago(96), now));
+    }
+
+    #[test]
+    fn background_shells_count_when_the_transcript_says_nothing() {
+        assert!(super::shells_matter(None, std::time::SystemTime::now()));
+    }
 
     #[test]
     fn mib_rounds_down() {
