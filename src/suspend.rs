@@ -891,25 +891,38 @@ pub fn flush(window: &str) -> Result<()> {
 /// framed by two '─' rules whose first line starts with '❯'. A long text
 /// may show there collapsed, as "[Pasted text …]".
 fn unsent(screen: &str, text: &str) -> bool {
-    let lines: Vec<&str> = screen.lines().collect();
-    let Some(top) = (0..lines.len().saturating_sub(1))
-        .rev()
-        .find(|&i| lines[i].starts_with('─') && lines[i + 1].starts_with('❯'))
-    else {
-        return false;
-    };
-    let input: String = lines[top + 1..]
-        .iter()
-        .take_while(|l| !l.starts_with('─'))
-        .map(|l| l.trim_start_matches('❯').trim())
-        .collect::<Vec<_>>()
-        .join(" ");
+    let input = input_box(screen);
     if input.contains("[Pasted text") {
         return true;
     }
     // Its first words are enough, and survive the box's line wrapping.
     let head: String = text.split_whitespace().take(6).collect::<Vec<_>>().join(" ");
     !head.is_empty() && input.split_whitespace().collect::<Vec<_>>().join(" ").contains(&head)
+}
+
+/// The text in the input box, on one line ("" when there is no box).
+fn input_box(screen: &str) -> String {
+    let lines: Vec<&str> = screen.lines().collect();
+    let Some(top) = (0..lines.len().saturating_sub(1))
+        .rev()
+        .find(|&i| lines[i].starts_with('─') && lines[i + 1].starts_with('❯'))
+    else {
+        return String::new();
+    };
+    lines[top + 1..]
+        .iter()
+        .take_while(|l| !l.starts_with('─'))
+        .map(|l| l.trim_start_matches('❯').trim())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Whether the input box holds `text` itself, typed in by an earlier try
+/// whose Enter got lost: to be submitted, not set aside as the user's
+/// draft or typed again. A collapsed paste does not count: it may be the
+/// user's.
+fn left_over(screen: &str, text: &str) -> bool {
+    unsent(screen, text) && !input_box(screen).contains("[Pasted text")
 }
 
 /// A line of `capture-pane -e` output as (all of its visible text, the
@@ -972,7 +985,11 @@ fn draft(screen: &str) -> bool {
 /// stash (Ctrl+S), which puts it back by itself once the message is sent;
 /// otherwise the message would be typed into the middle of it.
 fn type_in(target: &str, text: &str) -> Result<()> {
-    if tmux::capture_pane_escaped(target).map_or(false, |s| draft(&s)) {
+    // Left in the box by an earlier try whose Enter got lost: only Enter.
+    let already = tmux::capture_pane(target, 0).map_or(false, |s| left_over(&s, text));
+    if already {
+        tmux::send_enter(target)?;
+    } else if tmux::capture_pane_escaped(target).map_or(false, |s| draft(&s)) {
         tmux::send_key(target, "C-s")?;
         let deadline = Instant::now() + Duration::from_secs(3);
         while tmux::capture_pane_escaped(target).map_or(true, |s| draft(&s)) {
@@ -982,9 +999,11 @@ fn type_in(target: &str, text: &str) -> Result<()> {
             std::thread::sleep(Duration::from_millis(200));
         }
     }
-    tmux::send_literal(target, &text.replace(['\r', '\n'], " "))?;
-    std::thread::sleep(Duration::from_millis(300 + (text.len() as u64 / 10).min(1200)));
-    tmux::send_enter(target)?;
+    if !already {
+        tmux::send_literal(target, &text.replace(['\r', '\n'], " "))?;
+        std::thread::sleep(Duration::from_millis(300 + (text.len() as u64 / 10).min(1200)));
+        tmux::send_enter(target)?;
+    }
     // Enter again only when the text is plainly still waiting: in the box
     // on two looks in a row. A stray Enter after the message went through
     // would send the user's draft, which Claude Code puts back at once.
@@ -999,6 +1018,11 @@ fn type_in(target: &str, text: &str) -> Result<()> {
             tmux::send_enter(target)?;
             seen = 0;
         }
+    }
+    // Still there: not delivered. It stays queued, and the next try finds
+    // it in the box and only presses Enter.
+    if tmux::capture_pane(target, 0).map_or(false, |s| left_over(&s, text)) {
+        bail!("the message is still in the input box");
     }
     Ok(())
 }
@@ -1111,6 +1135,21 @@ mod tests {
         v.extend_from_slice(input);
         v.extend_from_slice(&[BAR, "  ⏵⏵ auto mode on (shift+tab to cycle)"]);
         v.join("\n")
+    }
+
+    #[test]
+    fn our_own_message_left_in_the_box_is_a_leftover_to_submit() {
+        let msg = "[ccfarm: message from the session \"ccfarm\", not from the user] Complemento al aviso anterior";
+        let s = screen(&["❯ [ccfarm: message from the session \"ccfarm\", not from the user] Complemento", "  al aviso anterior"]);
+        assert!(super::left_over(&s, msg));
+    }
+
+    #[test]
+    fn a_collapsed_paste_or_other_text_is_not_our_leftover() {
+        let msg = "[ccfarm: message from the session \"ccfarm\", not from the user] Complemento al aviso anterior";
+        assert!(!super::left_over(&screen(&["❯ [Pasted text #1 +12 lines]"]), msg));
+        assert!(!super::left_over(&screen(&["❯ borrador del usuario a medias"]), msg));
+        assert!(!super::left_over(&screen(&["❯ "]), msg));
     }
 
     #[test]
