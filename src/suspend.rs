@@ -31,9 +31,9 @@ fn busy_reason(s: &Session, p: &Pane) -> Option<String> {
     let a = activity_of(s, p);
     let live = shells_matter(a.as_ref().and_then(|a| a.last_message), std::time::SystemTime::now());
     if let Some(text) = tmux::capture_pane(&p.window_id, 0) {
-        // A permission prompt or a question waits for you with no
-        // "esc to interrupt" on screen.
-        if text.contains("Do you want to proceed?") || text.contains("Esc to cancel") {
+        // A permission prompt, a question or the folder trust dialog waits
+        // for you with no "esc to interrupt" on screen.
+        if crate::stuck::awaiting(&text).is_some() {
             return Some("waiting for your answer".into());
         }
         let tail: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).rev().take(6).collect();
@@ -278,6 +278,34 @@ pub fn keep(key: &str) -> Result<()> {
     writeln!(f, "{}", key)?;
     println!("{}: kept; it will not be asked about again.", key);
     Ok(())
+}
+
+/// mem-watch's look, every minute, for sessions stuck on a question: one
+/// that has waited STUCK_SECS is reported, once per wait, to the always-on
+/// sessions (`auto_suspend = false`, the concierge) and to the desktop.
+fn stuck_check(cfg: &Config, watch: &mut crate::stuck::Watch) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let farm = farm_of(cfg);
+    for (s, p) in farm.iter().filter(|(_, p)| !is_suspended(p)) {
+        let what = tmux::capture_pane(&p.window_id, 0).and_then(|t| crate::stuck::awaiting(&t));
+        if !watch.step(&s.window, what.is_some(), now) {
+            continue;
+        }
+        let what = what.unwrap_or("a question");
+        let text = crate::stuck::message(&s.name, what, crate::stuck::STUCK_SECS);
+        for (c, _) in farm.iter().filter(|(c, _)| !c.auto_suspend && c.window != s.window) {
+            if outbox::enqueue(&c.window, &text).is_ok() {
+                let _ = start_flush(&c.window);
+            }
+        }
+        let _ = std::process::Command::new("notify-send")
+            .args(["-a", "ccfarm", &format!("ccfarm: '{}' waits for an answer", s.name), &format!("Stuck on {}.", what)])
+            .status();
+        println!("[mem-watch] {} '{}' stuck on {}: told.", stamp(), s.name, what);
+        outbox::log(&format!("{}: stuck on {}, reported", s.name, what));
+    }
 }
 
 /// mem-watch's hourly look for leftovers: a session that has had some
@@ -634,6 +662,8 @@ pub fn memwatch() -> ! {
     let mut last_sweep = Instant::now() - Duration::from_secs(3600);
     let every = Duration::from_secs(lo::EVERY_SECS);
     // The first look waits ten minutes, so sessions just started settle.
+    let mut stuck = crate::stuck::Watch::default();
+    let mut last_stuck = Instant::now();
     let mut last_shells = Instant::now().checked_sub(every - Duration::from_secs(600)).unwrap_or_else(Instant::now);
     loop {
         let cfg = match Config::load(None) {
@@ -646,6 +676,10 @@ pub fn memwatch() -> ! {
         if last_shells.elapsed() >= every {
             last_shells = Instant::now();
             leftover_check(&cfg);
+        }
+        if last_stuck.elapsed() >= Duration::from_secs(crate::stuck::EVERY_SECS) {
+            last_stuck = Instant::now();
+            stuck_check(&cfg, &mut stuck);
         }
         let a = cfg.auto_suspend.clone();
         if !a.enabled {

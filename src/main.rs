@@ -11,6 +11,7 @@ mod keepalive;
 mod outbox;
 mod paths;
 mod rcwatch;
+mod stuck;
 mod leftovers;
 mod suspend;
 mod tmux;

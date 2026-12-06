@@ -257,6 +257,12 @@ is kept with `ccfarm keep <key>` and never asked about again
 (`~/.local/state/ccfarm/keep.txt`). `ccfarm leftovers` lists them at any
 time.
 
+Every minute, mem-watch also looks for sessions stuck on a question (the
+folder trust dialog, a permission prompt, a question): one that has waited
+five minutes cannot go on nor take queued messages, so mem-watch tells the
+always-on sessions (`auto_suspend = false`, such as a concierge) through
+their outbox, once per wait, and shows a desktop notification.
+
 Pressure is the PSI `full` avg60 of the user's systemd manager cgroup, the
 cgroup systemd-oomd watches (it acts at 50 % for 20 s). The 60-second
 average, because 10-second spikes past 10 % are routine on a busy desktop
