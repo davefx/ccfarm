@@ -59,6 +59,35 @@ pub fn sharing(name: &str, dir: &Path, all: &[(String, std::path::PathBuf)]) -> 
     all.iter().filter(|(n, d)| n != name && d == dir).map(|(n, _)| n.clone()).collect()
 }
 
+/// Sessions that share a folder with one being moved but are not being
+/// moved themselves.
+pub fn left_behind(moving: &[String], all: &[(String, std::path::PathBuf)]) -> Vec<String> {
+    let mut out = Vec::new();
+    for n in moving {
+        let Some((_, dir)) = all.iter().find(|(x, _)| x == n) else { continue };
+        for s in sharing(n, dir, all) {
+            if !moving.contains(&s) && !out.contains(&s) {
+                out.push(s);
+            }
+        }
+    }
+    out
+}
+
+/// The folders being moved, each once with its sessions, in the order
+/// first named.
+pub fn folders(moving: &[String], all: &[(String, std::path::PathBuf)]) -> Vec<(std::path::PathBuf, Vec<String>)> {
+    let mut out: Vec<(std::path::PathBuf, Vec<String>)> = Vec::new();
+    for n in moving {
+        let Some((_, dir)) = all.iter().find(|(x, _)| x == n) else { continue };
+        match out.iter_mut().find(|(d, _)| d == dir) {
+            Some((_, v)) => v.push(n.clone()),
+            None => out.push((dir.clone(), vec![n.clone()])),
+        }
+    }
+    out
+}
+
 /// The text of the mark left in the old copy.
 pub fn moved_note(host: &str, when: &str) -> String {
     format!(
@@ -102,6 +131,27 @@ pub fn project_entry(claude_json: &str, dir: &str) -> Option<serde_json::Value> 
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn sessions_sharing_a_folder_move_together_or_not_at_all() {
+        let all = vec![
+            ("A".to_string(), std::path::PathBuf::from("/p/a")),
+            ("A2".to_string(), std::path::PathBuf::from("/p/a")),
+            ("B".to_string(), std::path::PathBuf::from("/p/b")),
+        ];
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(left_behind(&names(&["A", "A2"]), &all).is_empty());
+        assert!(left_behind(&names(&["B"]), &all).is_empty());
+        assert_eq!(left_behind(&names(&["A", "B"]), &all), ["A2"]);
+        // Folders, each once, in the order first named.
+        assert_eq!(
+            folders(&names(&["B", "A2", "A"]), &all),
+            vec![
+                (std::path::PathBuf::from("/p/b"), names(&["B"])),
+                (std::path::PathBuf::from("/p/a"), names(&["A2", "A"])),
+            ]
+        );
+    }
 
     #[test]
     fn sessions_sharing_the_folder_are_found() {

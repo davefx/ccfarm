@@ -793,11 +793,13 @@ pub fn place(name: &str, host: &str) -> Result<()> {
     crate::farm::sync(&cfg)
 }
 
-/// `ccfarm move`: moves a session to another host. It is suspended here
-/// (left alone if busy, unless `force`), its containers stopped, its folder
-/// and conversation copied over, the placement updated, and it is set up on
-/// the new host as it was: awake or suspended.
-pub fn move_session(name: &str, to: &str, force: bool) -> Result<()> {
+/// `ccfarm move`: moves sessions to another host. Sessions that share a
+/// folder move together or not at all. Each folder's sessions are
+/// suspended here (left alone if busy, unless `force`), its containers
+/// stopped, the folder and its conversations copied over, the placement
+/// updated, and the sessions set up on the new host as they were: awake or
+/// suspended.
+pub fn move_sessions(names: &[String], to: &str, force: bool) -> Result<()> {
     let cfg = Config::load(None)?;
     let target = cfg
         .hosts
@@ -806,105 +808,172 @@ pub fn move_session(name: &str, to: &str, force: bool) -> Result<()> {
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("no [[host]] called '{}'", to))?;
     let all = cfg.resolve_all();
-    let w = config::sanitize_window(name);
-    let s = all
-        .iter()
-        .find(|s| s.name == name || s.window == w)
-        .cloned()
-        .ok_or_else(|| anyhow::anyhow!("no session called '{}'", name))?;
-    if s.host.as_deref().map_or(false, |h| h.eq_ignore_ascii_case(&target.name)) {
-        println!("{}: already lives on {}.", s.name, target.name);
-        return Ok(());
-    }
-    if let Some(pin) = cfg.sessions.iter().find(|c| c.name.as_deref() == Some(s.name.as_str())).and_then(|c| c.pin.clone()) {
-        bail!("{} is pinned to {}", s.name, pin);
+    let mut chosen: Vec<Session> = Vec::new();
+    for n in names {
+        let w = config::sanitize_window(n);
+        let s = all
+            .iter()
+            .find(|s| s.name == *n || s.window == w)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("no session called '{}'", n))?;
+        if !chosen.iter().any(|c| c.window == s.window) {
+            chosen.push(s);
+        }
     }
     let pairs: Vec<(String, std::path::PathBuf)> = all.iter().map(|x| (x.name.clone(), x.dir.clone())).collect();
-    let shared = crate::moving::sharing(&s.name, &s.dir, &pairs);
-    if !shared.is_empty() {
+    let chosen_names: Vec<String> = chosen.iter().map(|s| s.name.clone()).collect();
+    let left = crate::moving::left_behind(&chosen_names, &pairs);
+    if !left.is_empty() {
+        let mut all_names: Vec<String> = chosen_names.clone();
+        all_names.extend(left.iter().cloned());
+        let quoted: Vec<String> = all_names.iter().map(|n| format!("\"{}\"", n)).collect();
         bail!(
-            "{} shares its folder with {}: moving it alone would split the folder in two; not moved",
-            s.name,
-            shared.join(", ")
+            "{} shares a folder with what is being moved: moving them apart would split the folder in two. \
+             Move them together: ccfarm move {} {}",
+            left.join(", "),
+            quoted.join(" "),
+            target.name
         );
     }
-    if !s.local {
-        let host = cfg.hosts.iter().find(|h| Some(h.name.as_str()) == s.host.as_deref()).unwrap();
-        let mut args = vec!["move".to_string(), s.name.clone(), target.name.clone()];
+    for s in &chosen {
+        if let Some(pin) = cfg.sessions.iter().find(|c| c.name.as_deref() == Some(s.name.as_str())).and_then(|c| c.pin.clone()) {
+            bail!("{} is pinned to {}", s.name, pin);
+        }
+    }
+    let on_target = |s: &Session| s.host.as_deref().map_or(false, |h| h.eq_ignore_ascii_case(&target.name));
+    for s in chosen.iter().filter(|s| on_target(s)) {
+        println!("{}: already lives on {}.", s.name, target.name);
+    }
+    let chosen: Vec<Session> = chosen.into_iter().filter(|s| !on_target(s)).collect();
+
+    // Sessions living on another host are moved from there.
+    let mut failed = false;
+    let mut elsewhere: Vec<(String, Vec<String>)> = Vec::new();
+    for s in chosen.iter().filter(|s| !s.local) {
+        let addr = cfg.hosts.iter().find(|h| Some(h.name.as_str()) == s.host.as_deref()).map(|h| h.address.clone()).unwrap_or_default();
+        match elsewhere.iter_mut().find(|(a, _)| *a == addr) {
+            Some((_, v)) => v.push(s.name.clone()),
+            None => elsewhere.push((addr, vec![s.name.clone()])),
+        }
+    }
+    for (addr, ns) in elsewhere {
+        let mut args = vec!["move".to_string()];
+        args.extend(ns);
+        args.push(target.name.clone());
         if force {
             args.push("--force".into());
         }
-        return crate::farm::forward(&host.address, &args);
-    }
-
-    let farm = farm_of(&cfg);
-    let (s, p) = pick(&farm, &s.name)?.clone();
-    if tmux::caller_window().as_deref() == Some(p.window_id.as_str()) {
-        bail!("{}: that is this session; move it from another one", s.name);
-    }
-    let was_suspended = is_suspended(&p);
-    if !was_suspended {
-        if let Some(why) = busy_reason(&s, &p).filter(|_| !force) {
-            bail!("{}: busy ({}), not moved (--force to move it anyway)", s.name, why);
+        if let Err(e) = crate::farm::forward(&addr, &args) {
+            eprintln!("{}", e);
+            failed = true;
         }
-        park(&s, &p, &parents())?;
-        println!("{}: suspended for the move.", s.name);
+    }
+    let local: Vec<String> = chosen.iter().filter(|s| s.local).map(|s| s.name.clone()).collect();
+    for (_, group) in crate::moving::folders(&local, &pairs) {
+        let sessions: Vec<Session> = group.iter().filter_map(|n| chosen.iter().find(|s| s.name == *n).cloned()).collect();
+        if let Err(e) = move_folder(&cfg, &target, &sessions, force) {
+            eprintln!("{}", e);
+            failed = true;
+        }
+    }
+    if failed {
+        bail!("not everything was moved");
+    }
+    Ok(())
+}
+
+/// Moves the sessions of one folder, all of them, from this host.
+fn move_folder(cfg: &Config, target: &crate::config::HostCfg, sessions: &[Session], force: bool) -> Result<()> {
+    let farm = farm_of(cfg);
+    let names: Vec<String> = sessions.iter().map(|s| s.name.clone()).collect();
+    let label = names.join(" + ");
+    let mut here: Vec<(Session, Pane, bool)> = Vec::new();
+    for s in sessions {
+        let (s, p) = pick(&farm, &s.name)?.clone();
+        if tmux::caller_window().as_deref() == Some(p.window_id.as_str()) {
+            bail!("{}: that is this session; move it from another one", s.name);
+        }
+        let suspended = is_suspended(&p);
+        if !suspended && !force {
+            if let Some(why) = busy_reason(&s, &p) {
+                bail!("{}: busy ({}), nothing moved (--force to move it anyway)", s.name, why);
+            }
+        }
+        here.push((s, p, suspended));
+    }
+    let parents = parents();
+    for (s, p, suspended) in &here {
+        if !suspended {
+            park(s, p, &parents)?;
+            println!("{}: suspended for the move.", s.name);
+        }
     }
     let undo = |e: anyhow::Error| -> anyhow::Error {
-        if !was_suspended {
-            let _ = tmux::respawn_pane(&p.window_id, &crate::keepalive_command(&s));
-            mark(&s.window, false);
+        for (s, p, suspended) in &here {
+            if !suspended {
+                let _ = tmux::respawn_pane(&p.window_id, &crate::keepalive_command(s));
+                mark(&s.window, false);
+            }
         }
         e
     };
 
-    let stopped = stop_containers(&s.dir);
+    let dir = here[0].0.dir.clone();
+    let stopped = stop_containers(&dir);
     if !stopped.is_empty() {
-        println!("{}: stopped its containers: {}.", s.name, stopped.join(", "));
+        println!("{}: stopped its containers: {}.", label, stopped.join(", "));
     }
-    let ties = ties_here(&s.dir);
-
-    println!("{}: copying {} to {}…", s.name, s.dir.display(), target.name);
-    rsync_to(&s.dir, &target.address).map_err(undo)?;
-    let conv = crate::transcripts::project_dir(&s.dir);
+    let ties = ties_here(&dir);
+    println!("{}: copying {} to {}…", label, dir.display(), target.name);
+    rsync_to(&dir, &target.address).map_err(&undo)?;
+    let conv = crate::transcripts::project_dir(&dir);
     if conv.exists() {
-        rsync_to(&conv, &target.address).map_err(undo)?;
+        rsync_to(&conv, &target.address).map_err(&undo)?;
     }
-
-    place(&s.name, &target.name).map_err(undo)?;
     let entry = std::fs::read_to_string(crate::paths::home().join(".claude.json"))
         .ok()
-        .and_then(|t| crate::moving::project_entry(&t, &s.dir.display().to_string()))
+        .and_then(|t| crate::moving::project_entry(&t, &dir.display().to_string()))
         .map(|v| v.to_string())
         .unwrap_or_default();
-    let fork = crate::keepalive::fork_flag(&s.dir, &s.name);
-    let mut args = vec!["adopt".to_string(), s.name.clone()];
-    if was_suspended {
-        args.push("--suspended".into());
-    }
-    if fork.exists() {
-        args.push("--fork".into());
-    }
-    if let Err(e) = crate::farm::forward_with_input(&target.address, &args, &entry) {
-        let me = crate::farm::this_machine();
-        let _ = place(&s.name, &me);
-        return Err(undo(e));
+
+    let me = crate::farm::this_machine();
+    let mut placed: Vec<&Session> = Vec::new();
+    for (s, _, suspended) in &here {
+        let fork = crate::keepalive::fork_flag(&s.dir, &s.name);
+        let mut args = vec!["adopt".to_string(), s.name.clone()];
+        if *suspended {
+            args.push("--suspended".into());
+        }
+        if fork.exists() {
+            args.push("--fork".into());
+        }
+        let step = place(&s.name, &target.name)
+            .and_then(|_| crate::farm::forward_with_input(&target.address, &args, &entry));
+        if let Err(e) = step {
+            // Back home, every one of them.
+            let _ = place(&s.name, &me);
+            for q in &placed {
+                let _ = place(&q.name, &me);
+                let _ = crate::farm::forward(&target.address, &["stop".into(), q.name.clone()]);
+            }
+            return Err(undo(e));
+        }
+        placed.push(s);
     }
 
-    // Gone from here: its window, its tab, its marks.
-    crate::ui::close_view(&s.name, &s.window);
-    tmux::kill_window(&crate::tmux_session(), &s.window);
-    mark(&s.window, false);
-    let _ = std::fs::remove_file(&fork);
-    let _ = std::fs::write(
-        s.dir.join(crate::moving::MOVED_MARK),
-        crate::moving::moved_note(&target.name, &now_text()),
-    );
-    let queued = outbox::pending(&s.window).len();
-    println!("{}: now lives on {}{}.", s.name, target.name, if was_suspended { ", suspended" } else { "" });
-    if queued > 0 {
-        println!("  {} queued message(s) stayed here, in the outbox of '{}'.", queued, s.window);
+    // Gone from here: their windows, tabs and marks.
+    for (s, _, suspended) in &here {
+        crate::ui::close_view(&s.name, &s.window);
+        tmux::kill_window(&crate::tmux_session(), &s.window);
+        mark(&s.window, false);
+        let _ = std::fs::remove_file(crate::keepalive::fork_flag(&s.dir, &s.name));
+        println!("{}: now lives on {}{}.", s.name, target.name, if *suspended { ", suspended" } else { "" });
+        let queued = outbox::pending(&s.window).len();
+        if queued > 0 {
+            println!("  {} queued message(s) stayed here, in the outbox of '{}'.", queued, s.window);
+        }
     }
+    let _ = std::fs::write(dir.join(crate::moving::MOVED_MARK), crate::moving::moved_note(&target.name, &now_text()));
     if !ties.is_empty() {
         println!("  These still name its folder on this host and stay here:");
         for t in ties {

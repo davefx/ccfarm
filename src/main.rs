@@ -74,10 +74,12 @@ enum Cmd {
     },
     /// Copy the sessions file and the placement to the other hosts
     Sync,
-    /// Move a session to another host: suspend it, copy its folder and conversation, start it there
+    /// Move sessions to another host: suspend them, copy their folder and conversation, start them there.
+    /// Sessions sharing a folder move together: ccfarm move "a" "b" <host>
     Move {
-        name: String,
-        host: String,
+        /// The sessions, then the host
+        #[arg(required = true, num_args = 2..)]
+        args: Vec<String>,
         /// Move it even if it is busy, interrupting what it is doing
         #[arg(long)]
         force: bool,
@@ -227,7 +229,10 @@ fn execute(cmd: Cmd) -> Result<()> {
         Cmd::Attach { name } => attach(name.as_deref()),
         Cmd::List { rows } => suspend::list(rows),
         Cmd::Sync => farm::sync(&Config::load(None)?),
-        Cmd::Move { name, host, force } => suspend::move_session(&name, &host, force),
+        Cmd::Move { mut args, force } => {
+            let host = args.pop().unwrap_or_default();
+            suspend::move_sessions(&args, &host, force)
+        }
         Cmd::Place { name, host } => suspend::place(&name, &host),
         Cmd::Adopt { name, suspended, fork } => suspend::adopt(&name, suspended, fork),
         Cmd::Stop { name } => {

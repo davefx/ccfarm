@@ -141,7 +141,9 @@ pin = "desk"               # always lives on this host
 - When ssh has no agent in its environment, ccfarm hands it
   `~/.ssh/agent.sock`, the stable link to the user's agent.
 - Folders of sessions that live elsewhere need not exist on this host.
-- `ccfarm move <session> <host>` moves a session: it is suspended (left
+- `ccfarm move <session>... <host>` moves sessions; sessions that share a
+  folder must move together (`ccfarm move "a" "b" host`), or the folder
+  would split in two. Each one: it is suspended (left
   alone if busy, unless `--force`), its docker containers are stopped, its
   folder and its conversation (`~/.claude/projects/<folder>`) are copied
   with rsync onto the same paths, the placement is updated on every host,
