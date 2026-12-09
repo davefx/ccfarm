@@ -28,7 +28,6 @@ pub fn parse_placement(text: &str) -> Placement {
     toml::from_str::<File>(text).map(|f| f.placement).unwrap_or_default()
 }
 
-#[allow(dead_code)] // written by `ccfarm move` (next step)
 pub fn format_placement(p: &Placement) -> String {
     let mut out = String::from("# Where each ccfarm session lives now. Written by ccfarm.\n[placement]\n");
     for (w, h) in p {
@@ -55,7 +54,6 @@ pub fn load_placement() -> Placement {
     std::fs::read_to_string(placement_file()).map(|t| parse_placement(&t)).unwrap_or_default()
 }
 
-#[allow(dead_code)] // written by `ccfarm move` (next step)
 pub fn save_placement(p: &Placement) -> Result<()> {
     let path = placement_file();
     if let Some(d) = path.parent() {
@@ -147,7 +145,8 @@ pub fn agent_for_ssh(env: Option<&str>, link: &std::path::Path, link_exists: boo
     }
 }
 
-fn ssh_command(argv: &[String]) -> std::process::Command {
+/// A command (ssh, rsync) that reaches other hosts, with an agent.
+pub fn command(argv: &[String]) -> std::process::Command {
     let mut c = std::process::Command::new(&argv[0]);
     c.args(&argv[1..]);
     let link = crate::paths::agent_link();
@@ -158,6 +157,10 @@ fn ssh_command(argv: &[String]) -> std::process::Command {
     c
 }
 
+fn ssh_command(argv: &[String]) -> std::process::Command {
+    command(argv)
+}
+
 /// Runs ccfarm on another host with `args`, its output passed through.
 pub fn forward(address: &str, args: &[String]) -> Result<()> {
     let exe = crate::paths::self_exe();
@@ -166,6 +169,25 @@ pub fn forward(address: &str, args: &[String]) -> Result<()> {
         .status()
         .with_context(|| format!("cannot run ssh to {}", address))?;
     if !st.success() {
+        bail!("ccfarm on {} failed", address);
+    }
+    Ok(())
+}
+
+/// Runs ccfarm on another host with `args`, writing `input` to its
+/// standard input; its output is passed through.
+pub fn forward_with_input(address: &str, args: &[String], input: &str) -> Result<()> {
+    use std::io::Write;
+    let exe = crate::paths::self_exe();
+    let argv = ssh_argv(address, &exe.to_string_lossy(), args);
+    let mut child = ssh_command(&argv)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .with_context(|| format!("cannot run ssh to {}", address))?;
+    if let Some(mut i) = child.stdin.take() {
+        i.write_all(input.as_bytes())?;
+    }
+    if !child.wait()?.success() {
         bail!("ccfarm on {} failed", address);
     }
     Ok(())
@@ -280,13 +302,11 @@ pub fn sync(cfg: &Config) -> Result<()> {
             if !src.exists() {
                 continue;
             }
-            let ok = std::process::Command::new("ssh")
-                .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", &h.address, "mkdir", "-p", dst])
+            let ok = command(&["ssh".into(), "-o".into(), "BatchMode=yes".into(), "-o".into(), "ConnectTimeout=5".into(), h.address.clone(), "mkdir".into(), "-p".into(), dst.into()])
                 .status()
                 .map(|s| s.success())
                 .unwrap_or(false)
-                && std::process::Command::new("rsync")
-                    .args(["-a", &src.to_string_lossy(), &format!("{}:{}", h.address, dst)])
+                && command(&["rsync".into(), "-a".into(), "-e".into(), "ssh -o BatchMode=yes".into(), src.to_string_lossy().into_owned(), format!("{}:{}", h.address, dst)])
                     .status()
                     .map(|s| s.success())
                     .unwrap_or(false);

@@ -5,7 +5,7 @@ use std::time::SystemTime;
 
 /// Where Claude Code keeps the transcripts of the conversations started in
 /// `dir`: `~/.claude/projects/<dir with every non-alphanumeric char as '-'>`.
-fn project_dir(dir: &Path) -> PathBuf {
+pub(crate) fn project_dir(dir: &Path) -> PathBuf {
     let base = std::env::var("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| paths::home().join(".claude"));

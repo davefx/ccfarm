@@ -14,6 +14,7 @@ mod paths;
 mod rcwatch;
 mod stuck;
 mod leftovers;
+mod moving;
 mod suspend;
 mod tmux;
 mod transcripts;
@@ -73,6 +74,26 @@ enum Cmd {
     },
     /// Copy the sessions file and the placement to the other hosts
     Sync,
+    /// Move a session to another host: suspend it, copy its folder and conversation, start it there
+    Move {
+        name: String,
+        host: String,
+        /// Move it even if it is busy, interrupting what it is doing
+        #[arg(long)]
+        force: bool,
+    },
+    /// (internal) Record where a session lives, on the coordinating host
+    #[command(hide = true)]
+    Place { name: String, host: String },
+    /// (internal) Receiving end of a move
+    #[command(hide = true)]
+    Adopt {
+        name: String,
+        #[arg(long)]
+        suspended: bool,
+        #[arg(long)]
+        fork: bool,
+    },
     /// Close a session and its restart loop
     Stop { name: String },
     /// Free a session's memory: close its claude, keep the conversation
@@ -190,6 +211,9 @@ fn tmux_session() -> String {
 
 fn main() {
     let cli = Cli::parse();
+    // Started over ssh, or by a tmux server started over ssh: take the
+    // desktop's variables, so tabs still open on this host's desktop.
+    ui::borrow_desktop_env();
     let cmd = cli.cmd.unwrap_or(Cmd::Up { file: None, all: false, no_tabs: false });
     if let Err(e) = execute(cmd) {
         eprintln!("{}", e);
@@ -203,6 +227,9 @@ fn execute(cmd: Cmd) -> Result<()> {
         Cmd::Attach { name } => attach(name.as_deref()),
         Cmd::List { rows } => suspend::list(rows),
         Cmd::Sync => farm::sync(&Config::load(None)?),
+        Cmd::Move { name, host, force } => suspend::move_session(&name, &host, force),
+        Cmd::Place { name, host } => suspend::place(&name, &host),
+        Cmd::Adopt { name, suspended, fork } => suspend::adopt(&name, suspended, fork),
         Cmd::Stop { name } => {
             let local = elsewhere(&[name], "stop", &[])?;
             local.first().map_or(Ok(()), |n| stop(n))

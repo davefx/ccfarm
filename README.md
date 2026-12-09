@@ -141,6 +141,20 @@ pin = "desk"               # always lives on this host
 - When ssh has no agent in its environment, ccfarm hands it
   `~/.ssh/agent.sock`, the stable link to the user's agent.
 - Folders of sessions that live elsewhere need not exist on this host.
+- `ccfarm move <session> <host>` moves a session: it is suspended (left
+  alone if busy, unless `--force`), its docker containers are stopped, its
+  folder and its conversation (`~/.claude/projects/<folder>`) are copied
+  with rsync onto the same paths, the placement is updated on every host,
+  and the session starts on the new host as it was, awake or suspended,
+  with its tab on that host's desktop. Claude Code on the new host gets the
+  project's settings and trusts the folder, so it does not stop on the
+  trust question. The copy left behind keeps a `.ccfarm-moved` note and is
+  not deleted, so moving back only copies what changed. Crontab lines,
+  systemd user units and Claude scheduled tasks that name the folder stay
+  on the old host; `move` lists them.
+- A command started without the desktop's variables (over ssh, or from a
+  tmux server started over ssh) takes them from `systemctl --user
+  show-environment`, so tabs open on the right desktop.
 
 ## How it works
 

@@ -31,6 +31,40 @@ pub fn desktop() -> bool {
     std::env::var("DISPLAY").is_ok() || std::env::var("WAYLAND_DISPLAY").is_ok()
 }
 
+/// The variables a process needs to open windows on the user's desktop,
+/// from `systemctl --user show-environment`: GNOME and other desktops
+/// import them into the user manager when the graphical session starts.
+/// Nothing when no graphical session is up.
+pub fn desktop_vars(env: &str) -> Vec<(String, String)> {
+    const WANTED: [&str; 4] = ["WAYLAND_DISPLAY", "DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "XDG_CURRENT_DESKTOP"];
+    let vars: Vec<(String, String)> = env
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .filter(|(k, _)| WANTED.contains(k))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    if vars.iter().any(|(k, _)| k == "WAYLAND_DISPLAY" || k == "DISPLAY") {
+        vars
+    } else {
+        Vec::new()
+    }
+}
+
+/// A process started without the desktop's variables (over ssh, or by a
+/// tmux server started from ssh) takes them from the user manager, so a
+/// session woken up there still gets its tab on that host's desktop.
+pub fn borrow_desktop_env() {
+    if desktop() {
+        return;
+    }
+    let Ok(out) = Command::new("systemctl").args(["--user", "show-environment"]).output() else { return };
+    for (k, v) in desktop_vars(&String::from_utf8_lossy(&out.stdout)) {
+        if std::env::var_os(&k).is_none() {
+            std::env::set_var(k, v);
+        }
+    }
+}
+
 fn exists(prog: &str) -> bool {
     Command::new("sh")
         .args(["-c", &format!("command -v {}", prog)])
@@ -318,5 +352,29 @@ pub fn open_tabs(term: &str, tabs: &[Tab]) {
         // kgx/konsole/xfce4 add the tab to the most recently focused window;
         // the pause reduces the races.
         std::thread::sleep(std::time::Duration::from_millis(400));
+    }
+}
+
+#[cfg(test)]
+mod desktop_env_tests {
+    use super::*;
+
+    #[test]
+    fn the_graphical_session_variables_are_taken_from_the_user_manager() {
+        let text = "HOME=/home/u\nWAYLAND_DISPLAY=wayland-0\nDISPLAY=:0\nDBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus\nXDG_CURRENT_DESKTOP=ubuntu:GNOME\nLANG=es_ES.UTF-8\n";
+        assert_eq!(
+            desktop_vars(text),
+            [
+                ("WAYLAND_DISPLAY".to_string(), "wayland-0".to_string()),
+                ("DISPLAY".to_string(), ":0".to_string()),
+                ("DBUS_SESSION_BUS_ADDRESS".to_string(), "unix:path=/run/user/1000/bus".to_string()),
+                ("XDG_CURRENT_DESKTOP".to_string(), "ubuntu:GNOME".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn no_graphical_session_means_nothing_to_borrow() {
+        assert!(desktop_vars("HOME=/home/u\nDBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus\n").is_empty());
     }
 }

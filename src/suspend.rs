@@ -700,6 +700,260 @@ pub fn restart(names: &[String], force: bool, fork: bool) -> Result<()> {
 }
 
 // ===================================================================
+// move: a session changes host
+// ===================================================================
+
+fn now_text() -> String {
+    std::process::Command::new("date")
+        .arg("+%Y-%m-%d %H:%M")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default()
+}
+
+/// What outside the folder names it here: crontab, systemd user units,
+/// Claude scheduled tasks.
+fn ties_here(dir: &std::path::Path) -> Vec<String> {
+    let home = crate::paths::home();
+    let crontab = std::process::Command::new("crontab")
+        .arg("-l")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let read_dir = |d: std::path::PathBuf, file: Option<&str>| -> Vec<(String, String)> {
+        std::fs::read_dir(d)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let path = match file {
+                    Some(f) => e.path().join(f),
+                    None => e.path(),
+                };
+                let text = std::fs::read_to_string(&path).ok()?;
+                Some((e.file_name().to_string_lossy().into_owned(), text))
+            })
+            .collect()
+    };
+    let units = read_dir(home.join(".config/systemd/user"), None);
+    let tasks = read_dir(home.join(".claude/scheduled-tasks"), Some("SKILL.md"));
+    crate::moving::ties(dir, &home, &crontab, &units, &tasks)
+}
+
+/// Stops this session's docker containers (by compose folder or mounts),
+/// returning their names.
+fn stop_containers(dir: &std::path::Path) -> Vec<String> {
+    let d = dir.display().to_string();
+    let inside = |p: &str| p == d || p.starts_with(&format!("{}/", d));
+    let names: Vec<String> = containers()
+        .into_iter()
+        .filter(|c| c.compose_dir.as_deref().map_or(false, inside) || c.mounts.iter().any(|m| inside(m)))
+        .map(|c| c.name.trim_start_matches('/').to_string())
+        .collect();
+    if !names.is_empty() {
+        let _ = std::process::Command::new("docker").arg("stop").args(&names).output();
+    }
+    names
+}
+
+fn rsync_to(src: &std::path::Path, address: &str) -> Result<()> {
+    let parent = src.parent().map(|p| p.display().to_string()).unwrap_or_else(|| "/".into());
+    let ok = crate::farm::command(&["ssh".into(), "-o".into(), "BatchMode=yes".into(), address.into(), "mkdir".into(), "-p".into(), crate::shell_quote(&parent)])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !ok {
+        bail!("cannot create {} on {}", parent, address);
+    }
+    let argv = crate::moving::rsync_argv(src, address);
+    let st = crate::farm::command(&argv).status()?;
+    if !st.success() {
+        bail!("rsync of {} to {} failed", src.display(), address);
+    }
+    Ok(())
+}
+
+/// `ccfarm place`: records where a session lives, on the first host (the
+/// coordinator), and copies the placement to every other host.
+pub fn place(name: &str, host: &str) -> Result<()> {
+    let cfg = Config::load(None)?;
+    let Some(coord) = cfg.hosts.first() else { bail!("the farm has no [[host]]") };
+    let me = crate::farm::this_machine();
+    if !coord.name.eq_ignore_ascii_case(&me) {
+        return crate::farm::forward(&coord.address, &["place".into(), name.into(), host.into()]);
+    }
+    let s = cfg
+        .resolve_all()
+        .into_iter()
+        .find(|s| s.name == name || s.window == config::sanitize_window(name))
+        .ok_or_else(|| anyhow::anyhow!("no session called '{}'", name))?;
+    let mut p = crate::farm::load_placement();
+    p.insert(s.window.clone(), host.to_string());
+    crate::farm::save_placement(&p)?;
+    crate::farm::sync(&cfg)
+}
+
+/// `ccfarm move`: moves a session to another host. It is suspended here
+/// (left alone if busy, unless `force`), its containers stopped, its folder
+/// and conversation copied over, the placement updated, and it is set up on
+/// the new host as it was: awake or suspended.
+pub fn move_session(name: &str, to: &str, force: bool) -> Result<()> {
+    let cfg = Config::load(None)?;
+    let target = cfg
+        .hosts
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case(to))
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("no [[host]] called '{}'", to))?;
+    let all = cfg.resolve_all();
+    let w = config::sanitize_window(name);
+    let s = all
+        .iter()
+        .find(|s| s.name == name || s.window == w)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("no session called '{}'", name))?;
+    if s.host.as_deref().map_or(false, |h| h.eq_ignore_ascii_case(&target.name)) {
+        println!("{}: already lives on {}.", s.name, target.name);
+        return Ok(());
+    }
+    if let Some(pin) = cfg.sessions.iter().find(|c| c.name.as_deref() == Some(s.name.as_str())).and_then(|c| c.pin.clone()) {
+        bail!("{} is pinned to {}", s.name, pin);
+    }
+    if !s.local {
+        let host = cfg.hosts.iter().find(|h| Some(h.name.as_str()) == s.host.as_deref()).unwrap();
+        let mut args = vec!["move".to_string(), s.name.clone(), target.name.clone()];
+        if force {
+            args.push("--force".into());
+        }
+        return crate::farm::forward(&host.address, &args);
+    }
+
+    let farm = farm_of(&cfg);
+    let (s, p) = pick(&farm, &s.name)?.clone();
+    if tmux::caller_window().as_deref() == Some(p.window_id.as_str()) {
+        bail!("{}: that is this session; move it from another one", s.name);
+    }
+    let was_suspended = is_suspended(&p);
+    if !was_suspended {
+        if let Some(why) = busy_reason(&s, &p).filter(|_| !force) {
+            bail!("{}: busy ({}), not moved (--force to move it anyway)", s.name, why);
+        }
+        park(&s, &p, &parents())?;
+        println!("{}: suspended for the move.", s.name);
+    }
+    let undo = |e: anyhow::Error| -> anyhow::Error {
+        if !was_suspended {
+            let _ = tmux::respawn_pane(&p.window_id, &crate::keepalive_command(&s));
+            mark(&s.window, false);
+        }
+        e
+    };
+
+    let stopped = stop_containers(&s.dir);
+    if !stopped.is_empty() {
+        println!("{}: stopped its containers: {}.", s.name, stopped.join(", "));
+    }
+    let ties = ties_here(&s.dir);
+
+    println!("{}: copying {} to {}…", s.name, s.dir.display(), target.name);
+    rsync_to(&s.dir, &target.address).map_err(undo)?;
+    let conv = crate::transcripts::project_dir(&s.dir);
+    if conv.exists() {
+        rsync_to(&conv, &target.address).map_err(undo)?;
+    }
+
+    place(&s.name, &target.name).map_err(undo)?;
+    let entry = std::fs::read_to_string(crate::paths::home().join(".claude.json"))
+        .ok()
+        .and_then(|t| crate::moving::project_entry(&t, &s.dir.display().to_string()))
+        .map(|v| v.to_string())
+        .unwrap_or_default();
+    let fork = crate::keepalive::fork_flag(&s.dir, &s.name);
+    let mut args = vec!["adopt".to_string(), s.name.clone()];
+    if was_suspended {
+        args.push("--suspended".into());
+    }
+    if fork.exists() {
+        args.push("--fork".into());
+    }
+    if let Err(e) = crate::farm::forward_with_input(&target.address, &args, &entry) {
+        let me = crate::farm::this_machine();
+        let _ = place(&s.name, &me);
+        return Err(undo(e));
+    }
+
+    // Gone from here: its window, its tab, its marks.
+    crate::ui::close_view(&s.name, &s.window);
+    tmux::kill_window(&crate::tmux_session(), &s.window);
+    mark(&s.window, false);
+    let _ = std::fs::remove_file(&fork);
+    let _ = std::fs::write(
+        s.dir.join(crate::moving::MOVED_MARK),
+        crate::moving::moved_note(&target.name, &now_text()),
+    );
+    let queued = outbox::pending(&s.window).len();
+    println!("{}: now lives on {}{}.", s.name, target.name, if was_suspended { ", suspended" } else { "" });
+    if queued > 0 {
+        println!("  {} queued message(s) stayed here, in the outbox of '{}'.", queued, s.window);
+    }
+    if !ties.is_empty() {
+        println!("  These still name its folder on this host and stay here:");
+        for t in ties {
+            println!("    - {}", t);
+        }
+    }
+    Ok(())
+}
+
+/// `ccfarm adopt`: the receiving end of a move. Takes the project's Claude
+/// Code settings from stdin (trusting the folder), drops the mark of a
+/// previous move, and starts the session's window here.
+pub fn adopt(name: &str, suspended: bool, fork: bool) -> Result<()> {
+    use std::io::Read;
+    let mut entry = String::new();
+    std::io::stdin().read_to_string(&mut entry)?;
+    let cfg = Config::load(None)?;
+    let s = cfg
+        .resolve()
+        .into_iter()
+        .find(|s| s.name == name || s.window == config::sanitize_window(name))
+        .ok_or_else(|| anyhow::anyhow!("'{}' is not placed on this host", name))?;
+
+    let cj = crate::paths::home().join(".claude.json");
+    let old = std::fs::read_to_string(&cj).unwrap_or_default();
+    let entry: Option<serde_json::Value> = serde_json::from_str(&entry).ok();
+    let new = crate::moving::adopt_project(&old, &s.dir.display().to_string(), entry.as_ref())?;
+    let tmp = cj.with_extension("json.ccfarm-tmp");
+    std::fs::write(&tmp, new)?;
+    std::fs::rename(&tmp, &cj)?;
+    let _ = std::fs::remove_file(s.dir.join(crate::moving::MOVED_MARK));
+    if fork {
+        std::fs::create_dir_all(crate::paths::state_dir())?;
+        std::fs::write(crate::keepalive::fork_flag(&s.dir, &s.name), "")?;
+    }
+
+    let session = cfg.tmux_session.clone();
+    let command = if suspended {
+        crate::self_command(&["parked", &s.name])
+    } else {
+        crate::keepalive_command(&s)
+    };
+    match tmux::window_id(&session, &s.window) {
+        Some(id) => tmux::respawn_pane(&id, &command)?,
+        None if tmux::has_session(&session) => tmux::new_window(&session, &s.window, &s.dir, &command)?,
+        None => tmux::new_session_detached(&session, &s.window, &s.dir, &command)?,
+    }
+    tmux::respawn_on_kill(&session, &s.window);
+    mark(&s.window, suspended);
+    if !suspended && crate::ui::desktop() {
+        if let Some(term) = crate::ui::detect_terminal() {
+            crate::ui::open_tabs(&term, &[crate::ui::Tab { title: s.name.clone(), window: s.window.clone() }]);
+        }
+    }
+    Ok(())
+}
+
+// ===================================================================
 // mem-watch: automatic suspension
 // ===================================================================
 
