@@ -104,6 +104,44 @@ life of the window. Editing the file does not reach a session that is already
 running: close it (`ccfarm stop <name>`, or `ccfarm kill` for all) and bring
 it back up.
 
+### Several machines
+
+A farm can span several machines that reach each other over ssh without a
+password, with the same user and the same folder layout:
+
+```toml
+[[host]]
+name = "antero"            # the hostname, case aside
+address = "192.168.3.7"
+
+[[host]]
+name = "radbodo"
+address = "192.168.3.205"
+
+[[session]]
+path = "~/proyectos/clipboardwire"
+name = "clipboardwire"
+pin = "antero"             # always lives on this host
+```
+
+- The first host coordinates. A session lives there until it is placed on
+  another; where each one lives is kept in
+  `~/.local/state/ccfarm/placement.toml`, not in the sessions file, since it
+  changes on its own. `pin` overrides it.
+- Each host runs its own tmux session with the windows of the sessions that
+  live on it, and opens their tabs on its own desktop.
+- `send`, `restore`, `suspend`, `restart` and `stop` work from any host on
+  any session: for one that lives elsewhere, ccfarm runs the same command on
+  that host over ssh. A message sent to another host still says which
+  session sent it.
+- `ccfarm list` shows every host, with a HOST column and each host's total.
+  A host that cannot be reached is shown as such.
+- `ccfarm sync` copies the sessions file and the placement to the other
+  hosts. Edit the file on the first host and sync.
+- When ssh has no agent in its environment, ccfarm hands it
+  `~/.ssh/agent.sock`, the stable link to the user's agent.
+- Folders of sessions that live elsewhere need not exist on this host.
+
 ## How it works
 
 Claude processes **always** live inside tmux. The interface depends on where
@@ -376,6 +414,7 @@ session, so as not to steal it back.
 | `CCFARM_UI` | `tmux` or `gui` |
 | `CCFARM_TERM` | Preferred terminal emulator |
 | `CCFARM_AGENT_SOCK` | ssh-agent socket to prefer over the probed ones |
+| `CCFARM_HOST` | Which `[[host]]` this machine is, instead of its hostname |
 | `CCFARM_RC_INTERVAL` | Seconds between watcher checks (90) |
 | `CCFARM_RC_COOLDOWN` | Minimum wait between retries per pane (300) |
 

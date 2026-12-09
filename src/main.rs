@@ -7,6 +7,7 @@
 
 mod agent;
 mod config;
+mod farm;
 mod keepalive;
 mod outbox;
 mod paths;
@@ -63,9 +64,15 @@ enum Cmd {
         /// Specific session to jump to
         name: Option<String>,
     },
-    /// Show the state of the sessions
+    /// Show the state of the sessions, on every host of the farm
     #[command(alias = "ls")]
-    List,
+    List {
+        /// (internal) This host's rows only, for the host that asks
+        #[arg(long, hide = true)]
+        rows: bool,
+    },
+    /// Copy the sessions file and the placement to the other hosts
+    Sync,
     /// Close a session and its restart loop
     Stop { name: String },
     /// Free a session's memory: close its claude, keep the conversation
@@ -127,6 +134,9 @@ enum Cmd {
         /// Relaying the user's own words: do not mark the sending session
         #[arg(long)]
         as_user: bool,
+        /// (internal) The sending session, when the message comes from another host
+        #[arg(long, hide = true)]
+        from: Option<String>,
     },
     /// Claude Code hook entry points (configured in ~/.claude/settings.json)
     #[command(subcommand)]
@@ -152,6 +162,24 @@ enum Cmd {
     Rcwatch,
 }
 
+/// Sends the command for the named sessions that live on other hosts to
+/// those hosts, and returns the names left for this one.
+fn elsewhere(names: &[String], cmd: &str, flags: &[&str]) -> Result<Vec<String>> {
+    let Some(cfg) = Config::load(None).ok().filter(|c| !c.hosts.is_empty()) else {
+        return Ok(names.to_vec());
+    };
+    let (local, remote) = farm::partition(&cfg, names);
+    for (host, address, ns) in remote {
+        let mut args = vec![cmd.to_string()];
+        args.extend(flags.iter().map(|f| f.to_string()));
+        args.extend(ns);
+        if let Err(e) = farm::forward(&address, &args) {
+            eprintln!("{}: {}", host, e);
+        }
+    }
+    Ok(local)
+}
+
 fn tmux_session() -> String {
     std::env::var("CCFARM_SESSION").unwrap_or_else(|_| {
         Config::load(None)
@@ -173,16 +201,59 @@ fn execute(cmd: Cmd) -> Result<()> {
     match cmd {
         Cmd::Up { file, all, no_tabs } => up(file.as_deref(), all, !no_tabs),
         Cmd::Attach { name } => attach(name.as_deref()),
-        Cmd::List => suspend::list(),
-        Cmd::Stop { name } => stop(&name),
-        Cmd::Suspend { names, idle, force } => suspend::suspend(&names, idle, force),
-        Cmd::Restore { names, all } => suspend::restore(&names, all, true),
-        Cmd::Restart { names, force, fork } => suspend::restart(&names, force, fork),
+        Cmd::List { rows } => suspend::list(rows),
+        Cmd::Sync => farm::sync(&Config::load(None)?),
+        Cmd::Stop { name } => {
+            let local = elsewhere(&[name], "stop", &[])?;
+            local.first().map_or(Ok(()), |n| stop(n))
+        }
+        Cmd::Suspend { names, idle, force } => {
+            let local = elsewhere(&names, "suspend", if force { &["--force"] } else { &[] })?;
+            if local.is_empty() && !idle {
+                return Ok(());
+            }
+            suspend::suspend(&local, idle, force)
+        }
+        Cmd::Restore { names, all } => {
+            let local = elsewhere(&names, "restore", &[])?;
+            if local.is_empty() && !all {
+                return Ok(());
+            }
+            suspend::restore(&local, all, true)
+        }
+        Cmd::Restart { names, force, fork } => {
+            let mut flags = Vec::new();
+            if force {
+                flags.push("--force");
+            }
+            if fork {
+                flags.push("--fork");
+            }
+            let local = elsewhere(&names, "restart", &flags)?;
+            if local.is_empty() {
+                return Ok(());
+            }
+            suspend::restart(&local, force, fork)
+        }
         Cmd::Parked { name } => suspend::parked(&name),
         Cmd::Leftovers => suspend::leftovers(),
         Cmd::Keep { key } => suspend::keep(&key),
         Cmd::Memwatch => suspend::memwatch(),
-        Cmd::Send { name, text, as_user } => suspend::send(&name, &text, as_user),
+        Cmd::Send { name, text, as_user, from } => {
+            if let Some(cfg) = Config::load(None).ok().filter(|c| !c.hosts.is_empty()) {
+                let (_, remote) = farm::partition(&cfg, std::slice::from_ref(&name));
+                if let Some((_, address, _)) = remote.first() {
+                    let mut args = vec!["send".to_string(), name.clone(), text.clone()];
+                    if as_user {
+                        args.push("--as-user".into());
+                    } else if let Some(f) = from.or_else(suspend::caller_name) {
+                        args.extend(["--from".to_string(), f]);
+                    }
+                    return farm::forward(address, &args);
+                }
+            }
+            suspend::send(&name, &text, as_user, from.as_deref())
+        }
         Cmd::Hook(HookCmd::SessionStart) => suspend::session_start_hook(),
         Cmd::Deliver { target, text } => suspend::deliver(&target, &text),
         Cmd::Flush { window } => suspend::flush(&window),
@@ -219,7 +290,7 @@ fn keepalive_command(s: &Session) -> String {
     self_command(&kargs)
 }
 
-fn shell_quote(s: &str) -> String {
+pub(crate) fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
@@ -516,6 +587,6 @@ fn doctor() -> Result<()> {
         Err(e) => println!("{} {}", ko, e),
     }
     println!("== Running");
-    suspend::list()?;
+    suspend::list(false)?;
     Ok(())
 }

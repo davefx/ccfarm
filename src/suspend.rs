@@ -477,26 +477,70 @@ fn ago(secs: u64) -> String {
     }
 }
 
-pub fn list() -> Result<()> {
-    let farm = farm()?;
-    if farm.is_empty() {
-        println!("No sessions running.");
+/// This host's rows of `ccfarm list`.
+fn rows_of(cfg: &Config) -> Vec<crate::farm::Row> {
+    let parents = parents();
+    farm_of(cfg)
+        .iter()
+        .map(|(s, p)| crate::farm::Row {
+            name: s.name.clone(),
+            kib: tree_kib(p.pid, &parents),
+            idle_secs: idle_secs(s, p),
+            state: if is_suspended(p) {
+                "suspended".to_string()
+            } else {
+                busy_reason(s, p).map_or("idle".into(), |r| format!("busy: {}", r))
+            },
+        })
+        .collect()
+}
+
+/// `ccfarm list`: the sessions of this host and, when the farm has
+/// several, those of every other host too, asked over ssh. `rows_only`
+/// prints this host's rows in the form hosts exchange.
+pub fn list(rows_only: bool) -> Result<()> {
+    let cfg = Config::load(None)?;
+    let mine = rows_of(&cfg);
+    if rows_only {
+        print!("{}", crate::farm::format_rows(&mine));
         return Ok(());
     }
-    let parents = parents();
-    println!("{:<44} {:>8} {:>7}  {}", "SESSION", "MEMORY", "IDLE", "STATE");
-    let mut total = 0;
-    for (s, p) in &farm {
-        let state = if is_suspended(p) {
-            "suspended".to_string()
-        } else {
-            busy_reason(s, p).map_or("idle".into(), |r| format!("busy: {}", r))
-        };
-        let kib = tree_kib(p.pid, &parents);
-        total += kib;
-        println!("{:<44} {:>8} {:>7}  {}", s.name, mib(kib), ago(idle_secs(s, p)), state);
+    if cfg.hosts.is_empty() {
+        if mine.is_empty() {
+            println!("No sessions running.");
+            return Ok(());
+        }
+        println!("{:<44} {:>8} {:>7}  {}", "SESSION", "MEMORY", "IDLE", "STATE");
+        for r in &mine {
+            println!("{:<44} {:>8} {:>7}  {}", r.name, mib(r.kib), ago(r.idle_secs), r.state);
+        }
+        println!("{:<44} {:>8}", "", mib(mine.iter().map(|r| r.kib).sum()));
+        return Ok(());
     }
-    println!("{:<44} {:>8}", "", mib(total));
+    let me = crate::farm::this_machine();
+    let me = crate::farm::local_host(&cfg.hosts, &me).map(|h| h.name.clone());
+    println!("{:<44} {:>8} {:>7}  {:<10} {}", "SESSION", "MEMORY", "IDLE", "HOST", "STATE");
+    let mut totals = Vec::new();
+    for h in &cfg.hosts {
+        let rows = if me.as_deref() == Some(h.name.as_str()) {
+            mine.clone()
+        } else {
+            match crate::farm::capture_remote(&h.address, &["list".into(), "--rows".into()]) {
+                Ok(text) => crate::farm::parse_rows(&text),
+                Err(e) => {
+                    println!("{:<44} {:>8} {:>7}  {:<10} unreachable: {}", "", "", "", h.name, e);
+                    continue;
+                }
+            }
+        };
+        for r in &rows {
+            println!("{:<44} {:>8} {:>7}  {:<10} {}", r.name, mib(r.kib), ago(r.idle_secs), h.name, r.state);
+        }
+        totals.push((h.name.clone(), rows.iter().map(|r| r.kib).sum::<u64>()));
+    }
+    for (h, kib) in totals {
+        println!("{:<44} {:>8} {:>7}  {}", "", mib(kib), "", h);
+    }
     Ok(())
 }
 
@@ -824,6 +868,12 @@ fn caller_session(farm: &[(Session, Pane)]) -> Option<&Session> {
     farm.iter().find(|(_, p)| p.window_id == w).map(|(s, _)| s)
 }
 
+/// The name of the farm session this command runs in, if any.
+pub fn caller_name() -> Option<String> {
+    let farm = farm().ok()?;
+    caller_session(&farm).map(|s| s.name.clone())
+}
+
 /// What a message from another session starts with, so the receiver
 /// knows it is not its user talking and how to answer.
 fn from_header(sender: &str) -> String {
@@ -842,15 +892,15 @@ const SEND_WAIT: Duration = Duration::from_secs(4);
 /// unless `as_user` (the sender relays its user's own words). The message
 /// goes through the session's outbox: if the session is busy or still
 /// loading, it stays queued and is typed in as soon as the session is free.
-pub fn send(name: &str, text: &str, as_user: bool) -> Result<()> {
+pub fn send(name: &str, text: &str, as_user: bool, from: Option<&str>) -> Result<()> {
     let farm = farm()?;
     let (s, p) = pick(&farm, name)?;
-    let sender = caller_session(&farm);
-    if sender.map_or(false, |c| c.window == s.window) {
+    let sender = caller_session(&farm).map(|c| c.name.clone()).or_else(|| from.map(str::to_string));
+    if sender.as_deref().map_or(false, |c| config::sanitize_window(c) == s.window) {
         bail!("'{}' is this very session", s.name);
     }
     let text = match sender {
-        Some(c) if !as_user => format!("{} {}", from_header(&c.name), text),
+        Some(c) if !as_user => format!("{} {}", from_header(&c), text),
         _ => text.to_string(),
     };
     if is_suspended(p) {
@@ -1114,7 +1164,7 @@ pub fn session_start_hook() -> Result<()> {
     let farm = farm_of(&cfg);
     let Some(me) = caller_session(&farm) else { return Ok(()) };
     let others: Vec<String> = cfg
-        .resolve()
+        .resolve_all()
         .into_iter()
         .filter(|s| s.window != me.window)
         .map(|s| format!("\"{}\"", s.name))
