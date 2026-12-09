@@ -19,6 +19,23 @@ pub fn fork_flag(dir: &Path, name: &str) -> PathBuf {
     PathBuf::from(p)
 }
 
+/// The `claude` to run: the first on the PATH, else the native
+/// installer's `~/.local/bin/claude`, which a PATH set up without a login
+/// shell (a tmux server started over ssh) lacks. Else the bare name, so the
+/// error says what is missing.
+fn claude_program(path: Option<&str>, home: &std::path::Path) -> std::path::PathBuf {
+    let on_path = path
+        .unwrap_or_default()
+        .split(':')
+        .filter(|d| !d.is_empty())
+        .map(|d| std::path::Path::new(d).join("claude"))
+        .find(|p| p.is_file());
+    let local = home.join(".local/bin/claude");
+    on_path
+        .or_else(|| local.is_file().then_some(local))
+        .unwrap_or_else(|| std::path::PathBuf::from("claude"))
+}
+
 /// The arguments for `claude`: resume the conversation `found` (by id),
 /// or by name when there is a mark of one but no transcript, or create it.
 /// `fork` resumes a copy of it instead; only by id, the only sure way.
@@ -114,7 +131,8 @@ pub fn run(dir: &Path, name: &str, model: Option<&str>) -> Result<()> {
         let start = Instant::now();
         // Force session persistence on every start and restart, so Remote
         // Control can always reconnect to the session ccfarm keeps alive.
-        let rc = match Command::new("claude")
+        let program = claude_program(std::env::var("PATH").ok().as_deref(), &crate::paths::home());
+        let rc = match Command::new(&program)
             .args(&args)
             .env("CLAUDE_CODE_FORCE_SESSION_PERSISTENCE", "1")
             .spawn()
@@ -182,6 +200,27 @@ pub fn run(dir: &Path, name: &str, model: Option<&str>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_is_found_on_the_path_first_then_in_the_installers_folder() {
+        let tmp = std::env::temp_dir().join(format!("ccfarm-claude-{}", std::process::id()));
+        let bin = tmp.join("bin");
+        let home = tmp.join("home");
+        let local = home.join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::write(local.join("claude"), "").unwrap();
+        // Not on the PATH: the native installer's folder.
+        assert_eq!(claude_program(Some(bin.to_str().unwrap()), &home), local.join("claude"));
+        // On the PATH: that one.
+        std::fs::write(bin.join("claude"), "").unwrap();
+        assert_eq!(claude_program(Some(bin.to_str().unwrap()), &home), bin.join("claude"));
+        // Nowhere: the bare name, for the error to say so.
+        std::fs::remove_file(local.join("claude")).unwrap();
+        std::fs::remove_file(bin.join("claude")).unwrap();
+        assert_eq!(claude_program(Some(bin.to_str().unwrap()), &home), std::path::PathBuf::from("claude"));
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
 
     #[test]
     fn resumes_by_id() {
