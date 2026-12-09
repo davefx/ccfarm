@@ -344,7 +344,7 @@ mod tests {
 
     #[test]
     fn decodes_escapes() {
-        assert_eq!(json_string(r#"Cuéntamo + \"x\"" rest"#).unwrap(), "Cuéntamo + \"x\"");
+        assert_eq!(json_string(r#"Café + \"x\"" rest"#).unwrap(), "Café + \"x\"");
         assert_eq!(json_string("Emaús - App\",").unwrap(), "Emaús - App");
         assert_eq!(json_string(r#"😀""#).unwrap(), "😀");
         assert!(json_string("unterminated").is_none());
@@ -352,7 +352,7 @@ mod tests {
 
     #[test]
     fn project_key() {
-        assert!(project_dir(Path::new("/home/x/proyectos/sacatema.com"))
-            .ends_with("projects/-home-x-proyectos-sacatema-com"));
+        assert!(project_dir(Path::new("/home/x/projects/example.org"))
+            .ends_with("projects/-home-x-projects-example-org"));
     }
 }

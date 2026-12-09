@@ -1279,8 +1279,8 @@ mod tests {
 
     #[test]
     fn typed_message_left_in_the_box_is_unsent() {
-        let msg = "[ccfarm: message from the session \"Wareferry\", not from the user] hola qué tal";
-        let s = screen(&["❯ [ccfarm: message from the session \"Wareferry\", not from the user] hola", "  qué tal"]);
+        let msg = "[ccfarm: message from the session \"Shop\", not from the user] hola qué tal";
+        let s = screen(&["❯ [ccfarm: message from the session \"Shop\", not from the user] hola", "  qué tal"]);
         assert!(unsent(&s, msg));
     }
 

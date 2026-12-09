@@ -238,12 +238,12 @@ mod tests {
 
     const TWO_HOSTS: &str = r#"
 [[host]]
-name = "antero"
-address = "192.168.3.7"
+name = "alpha"
+address = "192.0.2.10"
 
 [[host]]
-name = "radbodo"
-address = "192.168.3.205"
+name = "beta"
+address = "192.0.2.11"
 
 [[session]]
 path = "/tmp"
@@ -252,7 +252,7 @@ name = "here"
 [[session]]
 path = "/nonexistent/ccfarm-test/elsewhere"
 name = "elsewhere"
-prefer = "radbodo"
+prefer = "beta"
 
 [[session]]
 path = "/nonexistent/ccfarm-test/missing"
@@ -261,13 +261,13 @@ name = "missing"
 [[session]]
 path = "/tmp"
 name = "pinned"
-pin = "antero"
+pin = "alpha"
 "#;
 
     fn placed() -> crate::farm::Placement {
         let mut p = crate::farm::Placement::new();
-        p.insert("elsewhere".into(), "radbodo".into());
-        p.insert("pinned".into(), "radbodo".into());
+        p.insert("elsewhere".into(), "beta".into());
+        p.insert("pinned".into(), "beta".into());
         p
     }
 
@@ -275,32 +275,32 @@ pin = "antero"
     fn hosts_pin_and_prefer_are_read() {
         let c: Config = toml::from_str(TWO_HOSTS).unwrap();
         assert_eq!(c.hosts.len(), 2);
-        assert_eq!(c.hosts[1].address, "192.168.3.205");
-        assert_eq!(c.sessions[1].prefer.as_deref(), Some("radbodo"));
-        assert_eq!(c.sessions[3].pin.as_deref(), Some("antero"));
+        assert_eq!(c.hosts[1].address, "192.0.2.11");
+        assert_eq!(c.sessions[1].prefer.as_deref(), Some("beta"));
+        assert_eq!(c.sessions[3].pin.as_deref(), Some("alpha"));
     }
 
     #[test]
     fn a_session_on_another_host_is_kept_although_its_folder_is_not_here() {
         let c: Config = toml::from_str(TWO_HOSTS).unwrap();
-        let all = c.resolve_with(Some("antero"), &placed());
+        let all = c.resolve_with(Some("alpha"), &placed());
         let names: Vec<&str> = all.iter().map(|s| s.name.as_str()).collect();
         // "missing" lives here (first host) and its folder does not exist.
         assert_eq!(names, ["here", "elsewhere", "pinned"]);
         let e = all.iter().find(|s| s.name == "elsewhere").unwrap();
-        assert_eq!(e.host.as_deref(), Some("radbodo"));
+        assert_eq!(e.host.as_deref(), Some("beta"));
         assert!(!e.local);
         assert_eq!(e.dir, std::path::PathBuf::from("/nonexistent/ccfarm-test/elsewhere"));
         let p = all.iter().find(|s| s.name == "pinned").unwrap();
-        assert_eq!(p.host.as_deref(), Some("antero"));
+        assert_eq!(p.host.as_deref(), Some("alpha"));
         assert!(p.local);
     }
 
     #[test]
     fn on_the_other_host_the_local_ones_are_the_others() {
         let c: Config = toml::from_str(TWO_HOSTS).unwrap();
-        let all = c.resolve_with(Some("radbodo"), &placed());
-        // "elsewhere" lives on radbodo, but its folder does not exist there
+        let all = c.resolve_with(Some("beta"), &placed());
+        // "elsewhere" lives on beta, but its folder does not exist there
         // either: skipped. Everything else is remote and kept.
         let names: Vec<&str> = all.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, ["here", "missing", "pinned"]);

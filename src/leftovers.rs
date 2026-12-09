@@ -292,17 +292,17 @@ mod tests {
 
     #[test]
     fn folders_are_encoded_like_claude_code_does() {
-        assert_eq!(encode("/home/u/proyectos/dfx-plugins/wareferry"), "-home-u-proyectos-dfx-plugins-wareferry");
-        assert_eq!(encode("/home/u/proyectos/davefx.com"), "-home-u-proyectos-davefx-com");
+        assert_eq!(encode("/home/u/projects/plugins/shop"), "-home-u-projects-plugins-shop");
+        assert_eq!(encode("/home/u/projects/example.com"), "-home-u-projects-example-com");
     }
 
     fn dirs() -> Vec<String> {
         vec![
-            "/home/u/proyectos/dfx-plugins".into(),
-            "/home/u/proyectos/dfx-plugins/wareferry".into(),
-            "/home/u/proyectos/factutronic".into(),
+            "/home/u/projects/plugins".into(),
+            "/home/u/projects/plugins/shop".into(),
+            "/home/u/projects/billing".into(),
             "/home/u".into(),
-            "/home/u/proyectos/dfx-plugins/dfx-prayer-intentions".into(),
+            "/home/u/projects/plugins/prayers".into(),
         ]
     }
 
@@ -310,10 +310,10 @@ mod tests {
     fn a_path_belongs_to_the_deepest_session_folder_holding_it() {
         let d = dirs();
         let o = |p: &str| owner_by_path(&[p], &d, "/tmp/claude-1000", "/home/u");
-        assert_eq!(o("/home/u/proyectos/dfx-plugins/wareferry/sub"), Some(1));
-        assert_eq!(o("/home/u/proyectos/dfx-plugins/other"), Some(0));
-        assert_eq!(o("/home/u/proyectos/factutronic"), Some(2));
-        assert_eq!(o("/home/u/proyectos/factutronic-old/x"), None);
+        assert_eq!(o("/home/u/projects/plugins/shop/sub"), Some(1));
+        assert_eq!(o("/home/u/projects/plugins/other"), Some(0));
+        assert_eq!(o("/home/u/projects/billing"), Some(2));
+        assert_eq!(o("/home/u/projects/billing-old/x"), None);
     }
 
     #[test]
@@ -323,43 +323,43 @@ mod tests {
 
     #[test]
     fn a_scratchpad_belongs_to_its_session() {
-        let p = "/tmp/claude-1000/-home-u-proyectos-factutronic/abc/scratchpad/srv.pem";
+        let p = "/tmp/claude-1000/-home-u-projects-billing/abc/scratchpad/srv.pem";
         assert_eq!(owner_by_path(&[p], &dirs(), "/tmp/claude-1000", "/home/u"), Some(2));
     }
 
     #[test]
     fn any_of_several_paths_will_do() {
-        let o = owner_by_path(&["/", "node", "/home/u/proyectos/factutronic/mock.js"], &dirs(), "/tmp/claude-1000", "/home/u");
+        let o = owner_by_path(&["/", "node", "/home/u/projects/billing/mock.js"], &dirs(), "/tmp/claude-1000", "/home/u");
         assert_eq!(o, Some(2));
     }
 
     #[test]
     fn a_container_name_points_to_its_session() {
-        assert_eq!(owner_by_name("factutronic-dev-pg", &dirs()), Some(2));
-        assert_eq!(owner_by_name("dfxpray-test-db", &dirs()), Some(4));
-        assert_eq!(owner_by_name("buildx_buildkit_wareferry0", &dirs()), Some(1));
+        assert_eq!(owner_by_name("billing-dev-pg", &dirs()), Some(2));
+        assert_eq!(owner_by_name("pray-test-db", &dirs()), Some(4));
+        assert_eq!(owner_by_name("buildx_buildkit_shop0", &dirs()), Some(1));
     }
 
     #[test]
     fn an_unknown_or_ambiguous_container_name_points_nowhere() {
         assert_eq!(owner_by_name("redis-cache-1", &dirs()), None);
-        assert_eq!(owner_by_name("dfx-test-db", &dirs()), None);
+        assert_eq!(owner_by_name("abc-test-db", &dirs()), None);
     }
 
     #[test]
     fn docker_inspect_lines_are_read() {
-        let c = parse_container("/cuentamo-db-1|2026-07-01T10:00:00.123456789Z|postgres:16|/home/u/proyectos/cuentamo|/home/u/proyectos/cuentamo/db;/var/lib/docker/volumes/x;").unwrap();
-        assert_eq!(c.name, "cuentamo-db-1");
+        let c = parse_container("/ledger-db-1|2026-07-01T10:00:00.123456789Z|postgres:16|/home/u/projects/ledger|/home/u/projects/ledger/db;/var/lib/docker/volumes/x;").unwrap();
+        assert_eq!(c.name, "ledger-db-1");
         assert_eq!(c.image, "postgres:16");
-        assert_eq!(c.compose_dir.as_deref(), Some("/home/u/proyectos/cuentamo"));
-        assert_eq!(c.mounts, vec!["/home/u/proyectos/cuentamo/db", "/var/lib/docker/volumes/x"]);
+        assert_eq!(c.compose_dir.as_deref(), Some("/home/u/projects/ledger"));
+        assert_eq!(c.mounts, vec!["/home/u/projects/ledger/db", "/var/lib/docker/volumes/x"]);
         let secs = c.started.unwrap().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
         assert_eq!(secs, 1782900000);
     }
 
     #[test]
     fn docker_inspect_lines_without_compose_or_mounts() {
-        let c = parse_container("/factutronic-dev-pg|2026-11-29T08:00:00Z|postgres:16||").unwrap();
+        let c = parse_container("/billing-dev-pg|2026-11-29T08:00:00Z|postgres:16||").unwrap();
         assert_eq!(c.compose_dir, None);
         assert!(c.mounts.is_empty());
         assert_eq!(parse_container("garbage"), None);

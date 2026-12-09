@@ -303,9 +303,15 @@ fn up(file: Option<&std::path::Path>, all: bool, tabs: bool) -> Result<()> {
     }
     let cfg = Config::load(file)?;
     let sessions: Vec<Session> = cfg.resolve();
-    if sessions.is_empty() {
-        bail!("none of the configured folders exists");
-    }
+    // A host of the farm with no session of its own still gets its tmux
+    // and watchers, ready for sessions to move in.
+    let empty_note = if sessions.is_empty() {
+        let me = farm::this_machine();
+        let me = farm::local_host(&cfg.hosts, &me).map(|h| h.name.clone());
+        Some(farm::nothing_here(&cfg.hosts, me.as_deref(), &cfg.resolve_all())?)
+    } else {
+        None
+    };
     let session = cfg.tmux_session.clone();
 
     // Lock: two simultaneous starts must not create the windows at once.
@@ -347,12 +353,21 @@ fn up(file: Option<&std::path::Path>, all: bool, tabs: bool) -> Result<()> {
     if cfg.remote_control_watch && !existing.iter().any(|w| w == "rc-watch") {
         let command = self_command(&["rcwatch"]);
         let dir = paths::home();
-        tmux::new_window(&session, "rc-watch", &dir, &command)?;
+        if fresh {
+            tmux::new_session_detached(&session, "rc-watch", &dir, &command)?;
+            fresh = false;
+        } else {
+            tmux::new_window(&session, "rc-watch", &dir, &command)?;
+        }
     }
 
     if cfg.auto_suspend.enabled && !existing.iter().any(|w| w == "mem-watch") {
         let command = self_command(&["memwatch"]);
-        tmux::new_window(&session, "mem-watch", &paths::home(), &command)?;
+        if fresh {
+            tmux::new_session_detached(&session, "mem-watch", &paths::home(), &command)?;
+        } else {
+            tmux::new_window(&session, "mem-watch", &paths::home(), &command)?;
+        }
     }
 
     // Also applied to windows that were already running, so an upgrade
@@ -370,6 +385,11 @@ fn up(file: Option<&std::path::Path>, all: bool, tabs: bool) -> Result<()> {
 
     // Suspended sessions get their tab back when they wake up; --all
     // wakes them now (restore opens their tabs).
+    if let Some(note) = empty_note {
+        println!("{}", note);
+        println!("tmux '{}' is running with its watchers, ready for sessions to move in.", session);
+        return Ok(());
+    }
     if all && !suspend::suspended_windows().is_empty() {
         suspend::restore(&[], true, tabs)?;
     }

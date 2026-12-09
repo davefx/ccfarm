@@ -111,17 +111,17 @@ password, with the same user and the same folder layout:
 
 ```toml
 [[host]]
-name = "antero"            # the hostname, case aside
-address = "192.168.3.7"
+name = "desk"              # the hostname, case aside
+address = "192.0.2.10"
 
 [[host]]
-name = "radbodo"
-address = "192.168.3.205"
+name = "tower"
+address = "192.0.2.11"
 
 [[session]]
-path = "~/proyectos/clipboardwire"
-name = "clipboardwire"
-pin = "antero"             # always lives on this host
+path = "~/projects/clipboard-tool"
+name = "clipboard-tool"
+pin = "desk"               # always lives on this host
 ```
 
 - The first host coordinates. A session lives there until it is placed on

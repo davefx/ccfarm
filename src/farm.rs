@@ -216,6 +216,25 @@ pub fn partition_with(
     (local, remote)
 }
 
+/// What `up` says on a host where no session lives: where they are, for a
+/// host of the farm (it still starts its tmux and watchers, ready for
+/// sessions to move in); an error anywhere else, as there is nothing to do.
+pub fn nothing_here(hosts: &[HostCfg], me: Option<&str>, all: &[crate::config::Session]) -> Result<String> {
+    let Some(me) = me.filter(|_| !hosts.is_empty()) else {
+        bail!("none of the configured folders exists");
+    };
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for s in all.iter().filter(|s| !s.local) {
+        let h = s.host.clone().unwrap_or_default();
+        match counts.iter_mut().find(|c| c.0 == h) {
+            Some(c) => c.1 += 1,
+            None => counts.push((h, 1)),
+        }
+    }
+    let list: Vec<String> = counts.iter().map(|(h, n)| format!("{} ({})", h, n)).collect();
+    Ok(format!("No session lives on {} yet; the others live on {}.", me, list.join(", ")))
+}
+
 /// One row of `ccfarm list`, as hosts exchange it.
 #[derive(Debug, PartialEq, Clone)]
 pub struct Row {
@@ -286,16 +305,16 @@ mod tests {
 
     fn hosts() -> Vec<HostCfg> {
         vec![
-            HostCfg { name: "antero".into(), address: "192.168.3.7".into() },
-            HostCfg { name: "radbodo".into(), address: "192.168.3.205".into() },
+            HostCfg { name: "alpha".into(), address: "192.0.2.10".into() },
+            HostCfg { name: "beta".into(), address: "192.0.2.11".into() },
         ]
     }
 
     #[test]
     fn placement_survives_a_round_trip_with_odd_names() {
         let mut p = Placement::new();
-        p.insert("Cu_ntamo".into(), "radbodo".into());
-        p.insert("odd name \"x\"".into(), "antero".into());
+        p.insert("Caf_".into(), "beta".into());
+        p.insert("odd name \"x\"".into(), "alpha".into());
         assert_eq!(parse_placement(&format_placement(&p)), p);
     }
 
@@ -308,7 +327,7 @@ mod tests {
     #[test]
     fn this_machine_is_found_among_the_hosts_regardless_of_case() {
         let h = hosts();
-        assert_eq!(local_host(&h, "Radbodo").map(|h| h.name.as_str()), Some("radbodo"));
+        assert_eq!(local_host(&h, "Beta").map(|h| h.name.as_str()), Some("beta"));
         assert!(local_host(&h, "elsewhere").is_none());
     }
 
@@ -316,10 +335,10 @@ mod tests {
     fn a_session_lives_on_its_pin_then_its_placement_then_the_first_host() {
         let h = hosts();
         let mut p = Placement::new();
-        p.insert("gnomint".into(), "radbodo".into());
-        assert_eq!(host_of(&h, &p, "gnomint", None).as_deref(), Some("radbodo"));
-        assert_eq!(host_of(&h, &p, "gnomint", Some("antero")).as_deref(), Some("antero"));
-        assert_eq!(host_of(&h, &p, "other", None).as_deref(), Some("antero"));
+        p.insert("builder".into(), "beta".into());
+        assert_eq!(host_of(&h, &p, "builder", None).as_deref(), Some("beta"));
+        assert_eq!(host_of(&h, &p, "builder", Some("alpha")).as_deref(), Some("alpha"));
+        assert_eq!(host_of(&h, &p, "other", None).as_deref(), Some("alpha"));
     }
 
     #[test]
@@ -327,23 +346,23 @@ mod tests {
         let h = hosts();
         let mut p = Placement::new();
         p.insert("x".into(), "gone".into());
-        assert_eq!(host_of(&h, &p, "x", None).as_deref(), Some("antero"));
-        assert_eq!(host_of(&h, &p, "x", Some("gone")).as_deref(), Some("antero"));
+        assert_eq!(host_of(&h, &p, "x", None).as_deref(), Some("alpha"));
+        assert_eq!(host_of(&h, &p, "x", Some("gone")).as_deref(), Some("alpha"));
     }
 
     #[test]
     fn without_hosts_no_session_has_one() {
-        assert_eq!(host_of(&[], &Placement::new(), "x", Some("antero")), None);
+        assert_eq!(host_of(&[], &Placement::new(), "x", Some("alpha")), None);
     }
 
     #[test]
     fn commands_for_sessions_elsewhere_go_to_that_host() {
         let h = hosts();
-        let me = local_host(&h, "antero");
-        assert_eq!(route(&h, me, Some("antero")), Route::Local);
+        let me = local_host(&h, "alpha");
+        assert_eq!(route(&h, me, Some("alpha")), Route::Local);
         assert_eq!(
-            route(&h, me, Some("radbodo")),
-            Route::Remote { host: "radbodo".into(), address: "192.168.3.205".into() }
+            route(&h, me, Some("beta")),
+            Route::Remote { host: "beta".into(), address: "192.0.2.11".into() }
         );
     }
 
@@ -351,45 +370,45 @@ mod tests {
     fn without_hosts_or_off_the_list_everything_is_local() {
         let h = hosts();
         assert_eq!(route(&[], None, None), Route::Local);
-        assert_eq!(route(&h, None, Some("radbodo")), Route::Local);
+        assert_eq!(route(&h, None, Some("beta")), Route::Local);
     }
 
     #[test]
     fn the_ssh_command_quotes_each_argument_for_the_remote_shell() {
         let argv = ssh_argv(
-            "192.168.3.205",
+            "192.0.2.11",
             "/home/u/.local/bin/ccfarm",
-            &["send".into(), "Cuéntamo".into(), "it's $HOME; rm -rf x".into()],
+            &["send".into(), "Café".into(), "it's $HOME; rm -rf x".into()],
         );
-        assert_eq!(&argv[..7], ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "192.168.3.205", "--"]);
+        assert_eq!(&argv[..7], ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "192.0.2.11", "--"]);
         assert_eq!(
             argv[7],
-            r#"'/home/u/.local/bin/ccfarm' 'send' 'Cuéntamo' 'it'\''s $HOME; rm -rf x'"#
+            r#"'/home/u/.local/bin/ccfarm' 'send' 'Café' 'it'\''s $HOME; rm -rf x'"#
         );
     }
 
     #[test]
     fn names_are_split_between_this_host_and_the_others() {
         let cfg: Config = toml::from_str(
-            "[[host]]\nname = \"antero\"\naddress = \"a\"\n[[host]]\nname = \"radbodo\"\naddress = \"r\"\n\
-             [[session]]\npath = \"/tmp\"\nname = \"Cuéntamo\"\n\
-             [[session]]\npath = \"/tmp\"\nname = \"gnomint\"\n\
-             [[session]]\npath = \"/tmp\"\nname = \"Hermaily\"\n",
+            "[[host]]\nname = \"alpha\"\naddress = \"a\"\n[[host]]\nname = \"beta\"\naddress = \"r\"\n\
+             [[session]]\npath = \"/tmp\"\nname = \"Café\"\n\
+             [[session]]\npath = \"/tmp\"\nname = \"builder\"\n\
+             [[session]]\npath = \"/tmp\"\nname = \"mailer\"\n",
         )
         .unwrap();
         let mut p = Placement::new();
-        p.insert("Cu_ntamo".into(), "radbodo".into());
-        p.insert("Hermaily".into(), "radbodo".into());
-        let names: Vec<String> = ["Cuéntamo", "gnomint", "Hermaily", "unknown"].iter().map(|s| s.to_string()).collect();
-        let (local, remote) = partition_with(&cfg, Some("antero"), &p, &names);
+        p.insert("Caf_".into(), "beta".into());
+        p.insert("mailer".into(), "beta".into());
+        let names: Vec<String> = ["Café", "builder", "mailer", "unknown"].iter().map(|s| s.to_string()).collect();
+        let (local, remote) = partition_with(&cfg, Some("alpha"), &p, &names);
         // An unknown name stays here, for the local command to report it.
-        assert_eq!(local, ["gnomint", "unknown"]);
-        assert_eq!(remote, vec![("radbodo".to_string(), "r".to_string(), vec!["Cuéntamo".to_string(), "Hermaily".to_string()])]);
-        // Seen from radbodo, it is the other way round.
-        let (local, remote) = partition_with(&cfg, Some("radbodo"), &p, &names);
-        assert_eq!(local, ["Cuéntamo", "Hermaily", "unknown"]);
-        assert_eq!(remote[0].0, "antero");
-        assert_eq!(remote[0].2, ["gnomint"]);
+        assert_eq!(local, ["builder", "unknown"]);
+        assert_eq!(remote, vec![("beta".to_string(), "r".to_string(), vec!["Café".to_string(), "mailer".to_string()])]);
+        // Seen from beta, it is the other way round.
+        let (local, remote) = partition_with(&cfg, Some("beta"), &p, &names);
+        assert_eq!(local, ["Café", "mailer", "unknown"]);
+        assert_eq!(remote[0].0, "alpha");
+        assert_eq!(remote[0].2, ["builder"]);
     }
 
     #[test]
@@ -399,6 +418,37 @@ mod tests {
         assert_eq!(agent_for_ssh(Some(""), link, true), Some(link.to_path_buf()));
         assert_eq!(agent_for_ssh(Some("/run/x"), link, true), None);
         assert_eq!(agent_for_ssh(None, link, false), None);
+    }
+
+    fn session(name: &str, host: Option<&str>, local: bool) -> crate::config::Session {
+        crate::config::Session {
+            dir: "/tmp".into(),
+            name: name.into(),
+            window: name.into(),
+            model: None,
+            auto_suspend: true,
+            host: host.map(str::to_string),
+            local,
+            prefer: None,
+        }
+    }
+
+    #[test]
+    fn a_host_with_no_sessions_yet_is_told_where_they_are() {
+        let all = vec![
+            session("a", Some("alpha"), false),
+            session("b", Some("alpha"), false),
+            session("c", Some("other"), false),
+        ];
+        let note = nothing_here(&hosts(), Some("beta"), &all).unwrap();
+        assert_eq!(note, "No session lives on beta yet; the others live on alpha (2), other (1).");
+    }
+
+    #[test]
+    fn a_single_machine_with_no_folders_is_still_an_error() {
+        assert!(nothing_here(&[], None, &[]).is_err());
+        // A machine that is not one of the hosts is not part of the farm.
+        assert!(nothing_here(&hosts(), None, &[session("a", Some("alpha"), false)]).is_err());
     }
 
     #[test]
