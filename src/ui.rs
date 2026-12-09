@@ -75,12 +75,22 @@ fn exists(prog: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Supported terminal emulators, in order of preference.
+pub const TERMINALS: [&str; 6] = ["kgx", "ptyxis", "gnome-terminal", "konsole", "xfce4-terminal", "kitty"];
+
+/// Ptyxis: the first tab opens a window of its own, the rest join the
+/// active one, which by then is that window.
+fn ptyxis_args(first: bool, title: &str, exe: &str, window: &str) -> Vec<String> {
+    let mode = if first { "--new-window" } else { "--tab" };
+    [mode, "-T", title, "--", exe, "view", window].iter().map(|s| s.to_string()).collect()
+}
+
 pub fn detect_terminal() -> Option<String> {
     let mut cands: Vec<String> = Vec::new();
     if let Ok(t) = std::env::var("CCFARM_TERM") {
         cands.push(t);
     }
-    for t in ["kgx", "gnome-terminal", "konsole", "xfce4-terminal", "kitty"] {
+    for t in TERMINALS {
         cands.push(t.to_string());
     }
     cands.into_iter().find(|t| exists(t))
@@ -307,6 +317,14 @@ pub fn open_tabs(term: &str, tabs: &[Tab]) {
                     std::thread::sleep(std::time::Duration::from_millis(1000));
                 }
             }
+            "ptyxis" => {
+                let mut c = Command::new("ptyxis");
+                c.args(ptyxis_args(first && !running("ptyxis"), title, &exe, w));
+                launch(&mut c);
+                if first {
+                    std::thread::sleep(std::time::Duration::from_millis(1000));
+                }
+            }
             "konsole" => {
                 let mut c = Command::new("konsole");
                 if !first {
@@ -376,5 +394,27 @@ mod desktop_env_tests {
     #[test]
     fn no_graphical_session_means_nothing_to_borrow() {
         assert!(desktop_vars("HOME=/home/u\nDBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus\n").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod ptyxis_tests {
+    use super::*;
+
+    #[test]
+    fn ptyxis_opens_a_window_first_then_tabs_in_it() {
+        assert_eq!(
+            ptyxis_args(true, "Emaús", "/bin/ccfarm", "Ema_s"),
+            ["--new-window", "-T", "Emaús", "--", "/bin/ccfarm", "view", "Ema_s"]
+        );
+        assert_eq!(
+            ptyxis_args(false, "x", "/bin/ccfarm", "x"),
+            ["--tab", "-T", "x", "--", "/bin/ccfarm", "view", "x"]
+        );
+    }
+
+    #[test]
+    fn ptyxis_is_a_known_terminal() {
+        assert!(TERMINALS.contains(&"ptyxis"));
     }
 }

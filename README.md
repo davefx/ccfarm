@@ -168,7 +168,7 @@ Claude processes **always** live inside tmux. The interface depends on where
   and the work stays reachable over SSH from somewhere else.
 
 Forceable with `CCFARM_UI=tmux|gui`. Supported emulators, in order of
-preference: kgx (GNOME Console), gnome-terminal, konsole, xfce4-terminal,
+preference: kgx (GNOME Console), ptyxis, gnome-terminal, konsole, xfce4-terminal,
 kitty (`CCFARM_TERM` to impose one).
 
 Running it twice duplicates nothing: there is a file lock, only the missing
