@@ -819,6 +819,15 @@ pub fn move_session(name: &str, to: &str, force: bool) -> Result<()> {
     if let Some(pin) = cfg.sessions.iter().find(|c| c.name.as_deref() == Some(s.name.as_str())).and_then(|c| c.pin.clone()) {
         bail!("{} is pinned to {}", s.name, pin);
     }
+    let pairs: Vec<(String, std::path::PathBuf)> = all.iter().map(|x| (x.name.clone(), x.dir.clone())).collect();
+    let shared = crate::moving::sharing(&s.name, &s.dir, &pairs);
+    if !shared.is_empty() {
+        bail!(
+            "{} shares its folder with {}: moving it alone would split the folder in two; not moved",
+            s.name,
+            shared.join(", ")
+        );
+    }
     if !s.local {
         let host = cfg.hosts.iter().find(|h| Some(h.name.as_str()) == s.host.as_deref()).unwrap();
         let mut args = vec!["move".to_string(), s.name.clone(), target.name.clone()];

@@ -53,6 +53,12 @@ pub fn ties(dir: &Path, home: &Path, crontab: &str, units: &[(String, String)], 
     out
 }
 
+/// The other sessions working in the same folder. Moving one alone would
+/// leave each host with its own copy, drifting apart.
+pub fn sharing(name: &str, dir: &Path, all: &[(String, std::path::PathBuf)]) -> Vec<String> {
+    all.iter().filter(|(n, d)| n != name && d == dir).map(|(n, _)| n.clone()).collect()
+}
+
 /// The text of the mark left in the old copy.
 pub fn moved_note(host: &str, when: &str) -> String {
     format!(
@@ -96,6 +102,17 @@ pub fn project_entry(claude_json: &str, dir: &str) -> Option<serde_json::Value> 
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn sessions_sharing_the_folder_are_found() {
+        let all = vec![
+            ("Ledger".to_string(), std::path::PathBuf::from("/p/ledger")),
+            ("Ledger + Docs".to_string(), std::path::PathBuf::from("/p/ledger")),
+            ("Docs".to_string(), std::path::PathBuf::from("/p/docs")),
+        ];
+        assert_eq!(sharing("Ledger", Path::new("/p/ledger"), &all), ["Ledger + Docs"]);
+        assert!(sharing("Docs", Path::new("/p/docs"), &all).is_empty());
+    }
 
     #[test]
     fn rsync_copies_the_folder_onto_the_same_path_minus_the_mark() {
