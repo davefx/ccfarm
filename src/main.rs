@@ -177,6 +177,10 @@ enum Cmd {
         /// Who the gateway logged in, for the audit log
         #[arg(long)]
         who: Option<String>,
+        /// Run as a restricted ssh key's command: who comes from the command
+        /// asked for, which must be `ccfarm mcp --who <email>`
+        #[arg(long, conflicts_with = "who")]
+        ssh: bool,
     },
     /// (internal) A session's last exchanges, as JSON
     #[command(hide = true)]
@@ -307,7 +311,14 @@ fn execute(cmd: Cmd) -> Result<()> {
         Cmd::Hook(HookCmd::SessionStart) => suspend::session_start_hook(),
         Cmd::Deliver { target, text } => suspend::deliver(&target, &text),
         Cmd::Flush { window } => suspend::flush(&window),
-        Cmd::Mcp { who } => mcp::run(who.as_deref()),
+        Cmd::Mcp { who, ssh: false } => mcp::run(who.as_deref()),
+        Cmd::Mcp { ssh: true, .. } => {
+            let asked = std::env::var("SSH_ORIGINAL_COMMAND").ok();
+            match mcp::who_from_ssh(asked.as_deref()) {
+                Ok(who) => mcp::run(Some(&who)),
+                Err(e) => anyhow::bail!(e),
+            }
+        }
         Cmd::Reply { name, last } => {
             let local = elsewhere(std::slice::from_ref(&name), "reply", &["--last", &last.to_string()])?;
             if local.is_empty() {

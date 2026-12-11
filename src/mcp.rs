@@ -551,6 +551,21 @@ impl Farm for RealFarm {
     }
 }
 
+/// `ccfarm mcp --ssh`, the only thing a gateway's key may run: who it
+/// logged in comes from the command the gateway asked for, which must be
+/// exactly `ccfarm mcp --who <email>`.
+pub fn who_from_ssh(cmd: Option<&str>) -> Result<String, String> {
+    let refuse = || Err("this key may only run: ccfarm mcp --who <email>".to_string());
+    let words: Vec<&str> = cmd.unwrap_or("").split_whitespace().collect();
+    let ["ccfarm", "mcp", "--who", email] = words[..] else { return refuse() };
+    let ok_char = |c: char| c.is_ascii_alphanumeric() || "._%+-@".contains(c);
+    let parts: Vec<&str> = email.split('@').collect();
+    if !email.chars().all(ok_char) || parts.len() != 2 || parts.iter().any(|p| p.is_empty()) {
+        return refuse();
+    }
+    Ok(email.to_string())
+}
+
 /// `ccfarm mcp`: serves on stdin/stdout.
 pub fn run(who: Option<&str>) -> anyhow::Result<()> {
     let cfg = crate::config::Config::load(None)?;
@@ -845,6 +860,26 @@ mod tests {
         let on_disk: Vec<Task> = serde_json::from_str(&std::fs::read_to_string(&tasks).unwrap()).unwrap();
         assert_eq!(on_disk.len(), 2);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn over_a_restricted_key_only_the_mcp_command_with_an_email_is_let_through() {
+        assert_eq!(who_from_ssh(Some("ccfarm mcp --who ana.p+x@example.com")), Ok("ana.p+x@example.com".to_string()));
+        assert_eq!(who_from_ssh(Some("  ccfarm  mcp --who A@b.es ")), Ok("A@b.es".to_string()));
+        for bad in [
+            None,
+            Some(""),
+            Some("ccfarm mcp"),
+            Some("ccfarm list"),
+            Some("ccfarm mcp --who a@b.es; rm -rf ~"),
+            Some("ccfarm mcp --who a@b.es extra"),
+            Some("ccfarm mcp --who $(id)@b.es"),
+            Some("ccfarm mcp --who nobody"),
+            Some("ccfarm mcp --who a@b@c"),
+            Some("sh -c ccfarm"),
+        ] {
+            assert!(who_from_ssh(bad).is_err(), "{:?}", bad);
+        }
     }
 
     #[test]

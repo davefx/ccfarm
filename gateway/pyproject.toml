@@ -1,0 +1,23 @@
+[project]
+name = "ccfarm-gateway"
+version = "0.1.0"
+description = "Puts `ccfarm mcp` on the web for claude.ai: Google login, an email allowlist, and ssh to the farm"
+requires-python = ">=3.11"
+dependencies = ["fastmcp==4.1.0"]
+
+[project.optional-dependencies]
+test = ["pytest", "pytest-asyncio"]
+
+[project.scripts]
+ccfarm-gateway = "ccfarm_gateway.server:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+pythonpath = ["src"]

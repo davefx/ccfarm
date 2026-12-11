@@ -1,0 +1,39 @@
+[Unit]
+Description=ccfarm MCP gateway (Google login, then ssh to the farm)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ccfarm-mcp
+Group=ccfarm-mcp
+# The Google OAuth client and ALLOWED_EMAILS, shared with other services.
+EnvironmentFile=/etc/ccfarm-mcp/google-oauth.env
+# PUBLIC_BASE_URL, JWT_SIGNING_KEY (its own), FARM_SSH_TARGET, ...
+EnvironmentFile=/etc/ccfarm-mcp/ccfarm-mcp.env
+Environment=FASTMCP_HOME=/var/lib/ccfarm-mcp/fastmcp
+Environment=HOME=/var/lib/ccfarm-mcp
+ExecStart=/opt/ccfarm-mcp/venv/bin/ccfarm-gateway
+Restart=on-failure
+RestartSec=5
+
+StateDirectory=ccfarm-mcp
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

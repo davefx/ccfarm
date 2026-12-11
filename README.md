@@ -368,8 +368,11 @@ prompt once and keeps it on later resumes.
 client list the farm's sessions, send one a message as if it were typed in
 it, and read the reply, however long it takes. It opens no port: a gateway
 that logs the user in (OAuth) runs it over ssh, as
-`ssh <coordinator> ccfarm mcp --who <account>`, ideally with a key that may
-run nothing else (`command="ccfarm mcp ..."` in `authorized_keys`).
+`ssh <coordinator> ccfarm mcp --who <account>`, with a key that may run
+nothing else: `command="ccfarm mcp --ssh",restrict` in `authorized_keys`.
+`--ssh` takes the account from the command the gateway asked for and refuses
+anything but `ccfarm mcp --who <email>`. Such a gateway, for claude.ai with a
+Google login, is in [`gateway/`](gateway/README.md).
 
 Its tools:
 
