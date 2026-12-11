@@ -9,7 +9,6 @@ use crate::farm::Row;
 use crate::reply::{self, Exchange};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 
@@ -80,8 +79,6 @@ pub struct Server<F: Farm> {
     tasks_file: Option<PathBuf>,
     audit_file: Option<PathBuf>,
     who: String,
-    sends: HashMap<String, Vec<u64>>,
-    next: u64,
 }
 
 fn text_result(text: impl Into<String>) -> Value {
@@ -149,27 +146,44 @@ fn tools() -> Value {
 
 impl<F: Farm> Server<F> {
     pub fn new(farm: F, cfg: McpCfg, sessions: Vec<String>) -> Self {
-        Server { farm, cfg, sessions, tasks: Vec::new(), tasks_file: None, audit_file: None, who: "-".into(), sends: HashMap::new(), next: 0 }
+        Server { farm, cfg, sessions, tasks: Vec::new(), tasks_file: None, audit_file: None, who: "-".into() }
     }
 
     /// Keeps tasks in `tasks` (loading those there, if young enough) and the
     /// audit log in `audit`, on behalf of `who`.
     pub fn persist(mut self, tasks: PathBuf, audit: PathBuf, who: &str) -> Self {
+        self.tasks_file = Some(tasks);
+        self.audit_file = Some(audit);
+        self.who = who.to_string();
+        self.reload();
+        self
+    }
+
+    /// The tasks on disk, young enough, as other servers may have changed
+    /// them: the gateway starts one server per request.
+    fn reload(&mut self) {
+        let Some(f) = &self.tasks_file else { return };
         let now = self.farm.now();
-        self.tasks = std::fs::read_to_string(&tasks)
+        self.tasks = std::fs::read_to_string(f)
             .ok()
             .and_then(|t| serde_json::from_str::<Vec<Task>>(&t).ok())
             .unwrap_or_default()
             .into_iter()
             .filter(|t| now.saturating_sub(t.since) < TASK_TTL)
             .collect();
-        self.tasks_file = Some(tasks);
-        self.audit_file = Some(audit);
-        self.who = who.to_string();
-        self
     }
 
-    fn save_tasks(&mut self) {
+    /// Changes the tasks with `change`, read afresh and written back while
+    /// holding a lock, so two servers never lose each other's changes.
+    fn change_tasks<R>(&mut self, change: impl FnOnce(&mut Vec<Task>) -> R) -> R {
+        use fs2::FileExt;
+        let lock = self.tasks_file.as_ref().and_then(|f| {
+            let l = std::fs::OpenOptions::new().create(true).write(true).open(f.with_extension("lock")).ok()?;
+            l.lock_exclusive().ok()?;
+            Some(l)
+        });
+        self.reload();
+        let r = change(&mut self.tasks);
         let now = self.farm.now();
         self.tasks.retain(|t| now.saturating_sub(t.since) < TASK_TTL);
         if let Some(f) = &self.tasks_file {
@@ -180,6 +194,8 @@ impl<F: Farm> Server<F> {
                 }
             }
         }
+        drop(lock);
+        r
     }
 
     fn audit(&self, tool: &str, session: &str, text: &str) {
@@ -267,6 +283,7 @@ impl<F: Farm> Server<F> {
 
     /// Waits up to `wait` seconds for the task's answer.
     fn await_task(&mut self, id: &str, wait: u64) -> Value {
+        self.reload();
         let Some(t) = self.tasks.iter().find(|t| t.id == id).cloned() else {
             return error_result(format!("no task {}", id));
         };
@@ -274,10 +291,11 @@ impl<F: Farm> Server<F> {
         loop {
             match self.check(&t) {
                 Ok(Some(reply)) => {
-                    if let Some(task) = self.tasks.iter_mut().find(|x| x.id == id) {
-                        task.done = true;
-                    }
-                    self.save_tasks();
+                    self.change_tasks(|tasks| {
+                        if let Some(task) = tasks.iter_mut().find(|x| x.id == id) {
+                            task.done = true;
+                        }
+                    });
                     return text_result(format!("status: done\n{}", reply));
                 }
                 Ok(None) => {}
@@ -295,15 +313,12 @@ impl<F: Farm> Server<F> {
         }
     }
 
-    fn rate_ok(&mut self, session: &str) -> bool {
+    /// Room for one more message to `session` this minute: the messages
+    /// sent are the tasks, so every server counts the same ones.
+    fn rate_ok(&self, session: &str) -> bool {
         let now = self.farm.now();
-        let v = self.sends.entry(session.to_string()).or_default();
-        v.retain(|t| now.saturating_sub(*t) < 60);
-        if v.len() >= self.cfg.max_sends_per_minute {
-            return false;
-        }
-        v.push(now);
-        true
+        let recent = self.tasks.iter().filter(|t| t.session == session && now.saturating_sub(t.since) < 60).count();
+        recent < self.cfg.max_sends_per_minute
     }
 
     fn send_message(&mut self, args: &Value) -> Value {
@@ -323,6 +338,7 @@ impl<F: Farm> Server<F> {
         self.audit("send_message", &name, &text);
 
         let state = self.state_of(&name);
+        self.reload();
         match &state {
             State::Waiting => return error_result(format!("'{}' is waiting for an answer on its screen; it takes no messages until someone answers it there", name)),
             State::Stopped | State::Unreachable(_) => return error_result(format!("'{}' is {}", name, state.word())),
@@ -343,10 +359,13 @@ impl<F: Farm> Server<F> {
         if let Err(e) = self.farm.send(&name, &text) {
             return error_result(format!("could not send it: {}", e));
         }
-        self.next += 1;
-        let id = format!("t{}-{}", since, self.next);
-        self.tasks.push(Task { id: id.clone(), session: name, text, since, done: false });
-        self.save_tasks();
+        let id = self.change_tasks(|tasks| {
+            // Unique among the tasks of that second, whichever server made them.
+            let n = (1..).find(|n| !tasks.iter().any(|t| t.id == format!("t{}-{}", since, n))).unwrap();
+            let id = format!("t{}-{}", since, n);
+            tasks.push(Task { id: id.clone(), session: name, text, since, done: false });
+            id
+        });
         self.await_task(&id, wait)
     }
 
@@ -367,6 +386,7 @@ impl<F: Farm> Server<F> {
         };
         self.audit("get_session", &name, "");
         let state = self.state_of(&name);
+        self.reload();
         let mut out = format!("{}: {}", name, state.word());
         for t in self.tasks.iter().filter(|t| t.session == name && !t.done) {
             out.push_str(&format!("\npending task {}: \"{}\"", t.id, first_line(&t.text, 80)));
@@ -552,6 +572,7 @@ pub fn run(who: Option<&str>) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use std::cell::Cell;
+    use std::collections::HashMap;
 
     /// A farm of two sessions whose replies the test scripts.
     struct Fake {
@@ -791,6 +812,38 @@ mod tests {
         f.clock.set(1000 + TASK_TTL);
         let s3 = server(f).persist(tasks, audit, "someone");
         assert!(s3.tasks.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The gateway starts one `ccfarm mcp` per request: servers that share the
+    /// files must see each other's tasks, share the rate limit and never hand
+    /// out the same task id.
+    #[test]
+    fn servers_sharing_the_files_work_as_one() {
+        let dir = std::env::temp_dir().join(format!("ccfarm-mcp-shared-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tasks, audit) = (dir.join("tasks.json"), dir.join("audit.log"));
+        let mut a = server(Fake::new()).persist(tasks.clone(), audit.clone(), "x");
+        let mut b = server(Fake::new()).persist(tasks.clone(), audit.clone(), "x");
+        a.cfg.max_sends_per_minute = 1;
+        b.cfg.max_sends_per_minute = 1;
+        let (_, ta) = call(&mut a, "send_message", json!({"name":"alpha","text":"uno","wait_seconds":0}));
+        // b was started before a's send, yet sees its task running.
+        let (err, text) = call(&mut b, "send_message", json!({"name":"alpha","text":"dos","wait_seconds":0}));
+        assert!(err && text.contains("get_task"), "{}", text);
+        let (_, text) = call(&mut b, "get_session", json!({"name":"alpha"}));
+        assert!(text.contains("pending task t1000-1"), "{}", text);
+        // The rate limit counts a's message too.
+        let (err, text) = call(&mut b, "send_message", json!({"name":"alpha","text":"dos","queue_if_busy":true,"wait_seconds":0}));
+        assert!(err && text.contains("too many"), "{}", text);
+        // Same second, other session: another id, and both tasks kept.
+        let (_, tb) = call(&mut b, "send_message", json!({"name":"Beta","text":"tres","queue_if_busy":true,"wait_seconds":0}));
+        assert!(ta.contains("task_id: t1000-1"), "{}", ta);
+        assert!(tb.contains("task_id: t1000-2"), "{}", tb);
+        let (_, text) = call(&mut a, "get_task", json!({"task_id":"t1000-2"}));
+        assert!(text.starts_with("status: running"), "{}", text);
+        let on_disk: Vec<Task> = serde_json::from_str(&std::fs::read_to_string(&tasks).unwrap()).unwrap();
+        assert_eq!(on_disk.len(), 2);
         std::fs::remove_dir_all(&dir).ok();
     }
 
