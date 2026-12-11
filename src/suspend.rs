@@ -495,17 +495,70 @@ fn rows_of(cfg: &Config) -> Vec<crate::farm::Row> {
         .collect()
 }
 
+/// The rows of every host of the farm, this one's read here and the others'
+/// asked over ssh; a host that cannot be reached carries its error.
+pub fn farm_rows(cfg: &Config) -> Vec<(Option<String>, std::result::Result<Vec<crate::farm::Row>, String>)> {
+    let mine = rows_of(cfg);
+    if cfg.hosts.is_empty() {
+        return vec![(None, Ok(mine))];
+    }
+    let me = crate::farm::this_machine();
+    let me = crate::farm::local_host(&cfg.hosts, &me).map(|h| h.name.clone());
+    let mut mine = Some(mine);
+    cfg.hosts
+        .iter()
+        .map(|h| {
+            let rows = if me.as_deref() == Some(h.name.as_str()) {
+                Ok(mine.take().unwrap_or_default())
+            } else {
+                crate::farm::capture_remote(&h.address, &["list".into(), "--rows".into()])
+                    .map(|t| crate::farm::parse_rows(&t))
+                    .map_err(|e| e.to_string())
+            };
+            (Some(h.name.clone()), rows)
+        })
+        .collect()
+}
+
+/// The last `last` exchanges of a session of this host, from its current
+/// transcript (only its tail is read).
+pub fn exchanges(name: &str, last: usize) -> Result<Vec<crate::reply::Exchange>> {
+    let cfg = Config::load(None)?;
+    let w = config::sanitize_window(name);
+    let s = cfg
+        .resolve()
+        .into_iter()
+        .find(|s| s.name == name || s.window == w)
+        .ok_or_else(|| anyhow::anyhow!("no session called '{}' on this host", name))?;
+    let Some((id, _)) = transcripts::latest(&s.dir, &s.name, &[]) else { return Ok(Vec::new()) };
+    let lines = transcripts::tail_lines(&transcripts::transcript_path(&s.dir, &id), 4 << 20);
+    let all = crate::reply::exchanges(lines);
+    Ok(all[all.len().saturating_sub(last)..].to_vec())
+}
+
+/// Cuts the turn a session of this host is running, as Escape does.
+pub fn interrupt(name: &str) -> Result<()> {
+    let farm = farm()?;
+    let (s, p) = pick(&farm, name)?;
+    if is_suspended(p) {
+        bail!("'{}' is suspended: nothing to interrupt", s.name);
+    }
+    tmux::send_escape(&p.window_id);
+    println!("{}: interrupted.", s.name);
+    Ok(())
+}
+
 /// `ccfarm list`: the sessions of this host and, when the farm has
 /// several, those of every other host too, asked over ssh. `rows_only`
 /// prints this host's rows in the form hosts exchange.
 pub fn list(rows_only: bool) -> Result<()> {
     let cfg = Config::load(None)?;
-    let mine = rows_of(&cfg);
     if rows_only {
-        print!("{}", crate::farm::format_rows(&mine));
+        print!("{}", crate::farm::format_rows(&rows_of(&cfg)));
         return Ok(());
     }
     if cfg.hosts.is_empty() {
+        let mine = rows_of(&cfg);
         if mine.is_empty() {
             println!("No sessions running.");
             return Ok(());
@@ -517,26 +570,21 @@ pub fn list(rows_only: bool) -> Result<()> {
         println!("{:<44} {:>8}", "", mib(mine.iter().map(|r| r.kib).sum()));
         return Ok(());
     }
-    let me = crate::farm::this_machine();
-    let me = crate::farm::local_host(&cfg.hosts, &me).map(|h| h.name.clone());
     println!("{:<44} {:>8} {:>7}  {:<10} {}", "SESSION", "MEMORY", "IDLE", "HOST", "STATE");
     let mut totals = Vec::new();
-    for h in &cfg.hosts {
-        let rows = if me.as_deref() == Some(h.name.as_str()) {
-            mine.clone()
-        } else {
-            match crate::farm::capture_remote(&h.address, &["list".into(), "--rows".into()]) {
-                Ok(text) => crate::farm::parse_rows(&text),
-                Err(e) => {
-                    println!("{:<44} {:>8} {:>7}  {:<10} unreachable: {}", "", "", "", h.name, e);
-                    continue;
-                }
+    for (host, rows) in farm_rows(&cfg) {
+        let host = host.unwrap_or_default();
+        let rows = match rows {
+            Ok(r) => r,
+            Err(e) => {
+                println!("{:<44} {:>8} {:>7}  {:<10} unreachable: {}", "", "", "", host, e);
+                continue;
             }
         };
         for r in &rows {
-            println!("{:<44} {:>8} {:>7}  {:<10} {}", r.name, mib(r.kib), ago(r.idle_secs), h.name, r.state);
+            println!("{:<44} {:>8} {:>7}  {:<10} {}", r.name, mib(r.kib), ago(r.idle_secs), host, r.state);
         }
-        totals.push((h.name.clone(), rows.iter().map(|r| r.kib).sum::<u64>()));
+        totals.push((host, rows.iter().map(|r| r.kib).sum::<u64>()));
     }
     for (h, kib) in totals {
         println!("{:<44} {:>8} {:>7}  {}", "", mib(kib), "", h);

@@ -48,6 +48,36 @@ pub struct Config {
     /// placement and is where a session lives until placed elsewhere.
     #[serde(default, rename = "host")]
     pub hosts: Vec<HostCfg>,
+    #[serde(default)]
+    pub mcp: McpCfg,
+}
+
+/// `[mcp]`: what `ccfarm mcp` lets an MCP client see and do.
+#[derive(Debug, Deserialize, Clone)]
+#[serde(default)]
+pub struct McpCfg {
+    /// Sessions it may reach, by name; empty means all of them.
+    pub expose: Vec<String>,
+    /// A reply longer than this is cut.
+    pub max_response_chars: usize,
+    /// How long `send_message` waits for the reply before handing back a task.
+    pub default_wait_seconds: u64,
+    /// The longest message it accepts.
+    pub max_text_chars: usize,
+    /// Messages per session and minute.
+    pub max_sends_per_minute: usize,
+}
+
+impl Default for McpCfg {
+    fn default() -> Self {
+        McpCfg {
+            expose: Vec::new(),
+            max_response_chars: 4000,
+            default_wait_seconds: 20,
+            max_text_chars: 8000,
+            max_sends_per_minute: 6,
+        }
+    }
 }
 
 /// `[[host]]`: a machine of the farm, reached over ssh.
@@ -106,6 +136,8 @@ pub struct SessionCfg {
     pub pin: Option<String>,
     /// Host it would rather live on, when there is room.
     pub prefer: Option<String>,
+    /// `false` keeps it out of reach of `ccfarm mcp`.
+    pub mcp: Option<bool>,
 }
 
 /// A resolved session: absolute folder, name and tmux window.
@@ -158,6 +190,21 @@ impl Config {
             bail!("no session is defined in {}", path.display());
         }
         Ok(cfg)
+    }
+
+    /// The names of the sessions an MCP client may reach: those in
+    /// `[mcp] expose` (all, when it is empty) not marked `mcp = false`.
+    pub fn mcp_sessions(&self) -> Vec<String> {
+        self.sessions
+            .iter()
+            .filter(|s| s.mcp != Some(false))
+            .filter_map(|s| {
+                s.name.clone().or_else(|| {
+                    paths::expand_tilde(&s.path).file_name().map(|n| n.to_string_lossy().to_string())
+                })
+            })
+            .filter(|n| self.mcp.expose.is_empty() || self.mcp.expose.contains(n))
+            .collect()
     }
 
     /// The sessions that live on this machine.
@@ -305,6 +352,20 @@ pin = "alpha"
         let names: Vec<&str> = all.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, ["here", "missing", "pinned"]);
         assert!(all.iter().all(|s| !s.local));
+    }
+
+    #[test]
+    fn mcp_settings_and_who_is_exposed() {
+        let c: Config = toml::from_str(
+            "[mcp]\nexpose = [\"a\", \"b\"]\nmax_response_chars = 100\n\n[[session]]\npath = \"/tmp\"\nname = \"a\"\n\n[[session]]\npath = \"/tmp\"\nname = \"b\"\nmcp = false\n\n[[session]]\npath = \"/tmp\"\nname = \"c\"\n",
+        )
+        .unwrap();
+        assert_eq!(c.mcp.max_response_chars, 100);
+        assert_eq!(c.mcp.default_wait_seconds, 20);
+        assert_eq!(c.mcp.max_text_chars, 8000);
+        assert_eq!(c.mcp_sessions(), vec!["a".to_string()]);
+        let all: Config = toml::from_str("[[session]]\npath = \"/tmp\"\nname = \"x\"\n").unwrap();
+        assert_eq!(all.mcp_sessions(), vec!["x".to_string()]);
     }
 
     #[test]

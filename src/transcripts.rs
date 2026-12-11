@@ -302,6 +302,26 @@ fn lines_since(file: &Path, since: SystemTime) -> Option<Vec<String>> {
     Some(lines)
 }
 
+/// The whole lines in the last `bytes` of `file`: enough of a long
+/// transcript to hold its latest exchanges without reading hundreds of MB.
+pub fn tail_lines(file: &Path, bytes: u64) -> Vec<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(file) else { return Vec::new() };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub(bytes);
+    let mut buf = Vec::new();
+    if f.seek(SeekFrom::Start(start)).is_err() || f.read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    // Unless the read began at the start, the first line is cut.
+    if start > 0 && !lines.is_empty() {
+        lines.remove(0);
+    }
+    lines
+}
+
 /// Path of the transcript of conversation `id` started in `dir`.
 pub fn transcript_path(dir: &Path, id: &str) -> PathBuf {
     project_dir(dir).join(format!("{}.jsonl", id))
@@ -310,6 +330,19 @@ pub fn transcript_path(dir: &Path, id: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tail_holds_whole_lines_only() {
+        let dir = std::env::temp_dir().join(format!("ccfarm-tail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("t.jsonl");
+        std::fs::write(&f, "first line\nsecond\nthird\n").unwrap();
+        // 10 bytes from the end: "nd\nthird\n": the cut line is dropped.
+        assert_eq!(tail_lines(&f, 10), vec!["third"]);
+        assert_eq!(tail_lines(&f, 1000), vec!["first line", "second", "third"]);
+        assert!(tail_lines(&dir.join("missing"), 10).is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn stamps() {

@@ -12,6 +12,8 @@ mod keepalive;
 mod outbox;
 mod paths;
 mod rcwatch;
+mod mcp;
+mod reply;
 mod stuck;
 mod leftovers;
 mod moving;
@@ -170,6 +172,22 @@ enum Cmd {
     /// (internal) Types a session's queued messages in once it is free
     #[command(hide = true)]
     Flush { window: String },
+    /// MCP server on stdin/stdout, for a gateway that reaches this host over ssh
+    Mcp {
+        /// Who the gateway logged in, for the audit log
+        #[arg(long)]
+        who: Option<String>,
+    },
+    /// (internal) A session's last exchanges, as JSON
+    #[command(hide = true)]
+    Reply {
+        name: String,
+        #[arg(long, default_value_t = 5)]
+        last: usize,
+    },
+    /// (internal) Cuts the turn a session is running, as Escape does
+    #[command(hide = true)]
+    Interrupt { name: String },
     /// (internal) Waiting screen of a suspended session
     #[command(hide = true)]
     Parked { name: String },
@@ -289,6 +307,19 @@ fn execute(cmd: Cmd) -> Result<()> {
         Cmd::Hook(HookCmd::SessionStart) => suspend::session_start_hook(),
         Cmd::Deliver { target, text } => suspend::deliver(&target, &text),
         Cmd::Flush { window } => suspend::flush(&window),
+        Cmd::Mcp { who } => mcp::run(who.as_deref()),
+        Cmd::Reply { name, last } => {
+            let local = elsewhere(std::slice::from_ref(&name), "reply", &["--last", &last.to_string()])?;
+            if local.is_empty() {
+                return Ok(());
+            }
+            println!("{}", serde_json::to_string(&suspend::exchanges(&name, last)?)?);
+            Ok(())
+        }
+        Cmd::Interrupt { name } => {
+            let local = elsewhere(std::slice::from_ref(&name), "interrupt", &[])?;
+            local.first().map_or(Ok(()), |n| suspend::interrupt(n))
+        }
         Cmd::Kill => kill(),
         Cmd::Edit => edit(),
         Cmd::Doctor => doctor(),

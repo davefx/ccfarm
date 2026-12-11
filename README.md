@@ -362,6 +362,51 @@ It takes effect when a session starts, resumes, is cleared or compacts. A
 system prompt would not do: Claude Code records a conversation's system
 prompt once and keeps it on later resumes.
 
+### Reaching the sessions from an MCP client
+
+`ccfarm mcp` is an MCP server on standard input and output. It lets an MCP
+client list the farm's sessions, send one a message as if it were typed in
+it, and read the reply, however long it takes. It opens no port: a gateway
+that logs the user in (OAuth) runs it over ssh, as
+`ssh <coordinator> ccfarm mcp --who <account>`, ideally with a key that may
+run nothing else (`command="ccfarm mcp ..."` in `authorized_keys`).
+
+Its tools:
+
+| Tool | What it does |
+|---|---|
+| `list_sessions` | Every session, its state (idle, busy, waiting for an answer on its screen, suspended, stopped) and host |
+| `get_session` | One session's state, the message of ours still running there, and its last exchanges |
+| `send_message` | Sends a message and waits up to `wait_seconds` (20 by default, 50 at most) for the reply; if it takes longer, returns a `task_id` |
+| `get_task` | The reply to that message, waiting up to `wait_seconds` for it |
+| `get_transcript` | The last exchanges of a session, as plain text |
+| `interrupt_session` | Stops the turn a session is running, as pressing Escape |
+
+A message is refused when the session is waiting for an answer on its
+screen, stopped, or busy (unless `queue_if_busy` is set; then it is queued,
+three at most), and when it is empty or too long. A session takes at most
+one message of ours at a time. Replies come from the session's transcript:
+the text Claude wrote, without the tool calls, which are only counted.
+Answering permission prompts is deliberately not possible.
+
+Tasks are kept in `~/.local/state/ccfarm/tasks.json` for a day, so they
+survive the server being started again; every call is logged in
+`~/.local/state/ccfarm/mcp-audit.log` (time, account, tool, session, first
+200 characters of the message).
+
+```toml
+[mcp]
+expose = ["api", "web"]      # sessions it may reach; empty or absent: all
+max_response_chars = 4000    # longer replies are cut
+default_wait_seconds = 20
+max_text_chars = 8000
+max_sends_per_minute = 6     # per session
+
+[[session]]
+path = "~/private"
+mcp = false                  # never reachable through ccfarm mcp
+```
+
 ### ssh-agent
 
 A *persistent* agent is *always* preferred, because it is the only one

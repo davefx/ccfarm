@@ -183,6 +183,11 @@ pub fn send_key(pane: &str, key: &str) -> Result<()> {
     run(&["send-keys", "-t", pane, key]).map(|_| ())
 }
 
+/// Presses Escape in the pane: Claude Code cuts the turn it is running.
+pub fn send_escape(pane: &str) {
+    let _ = run(&["send-keys", "-t", pane, "Escape"]);
+}
+
 pub fn send_keys(pane: &str, text: &str) {
     let _ = run(&["send-keys", "-t", pane, text, "Enter"]);
 }

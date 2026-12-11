@@ -1,0 +1,815 @@
+//! `ccfarm mcp`: an MCP server on standard input and output, so an MCP
+//! client (through a gateway that does the login, reaching this host over
+//! ssh) can list the farm's sessions, send one a message and read what it
+//! answered. Only sessions of the sessions file, and only their prompt: no
+//! shell. JSON-RPC, one message per line.
+
+use crate::config::McpCfg;
+use crate::farm::Row;
+use crate::reply::{self, Exchange};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::{BufRead, Write};
+use std::path::PathBuf;
+
+/// What the server needs from the farm; the tests use a fake one.
+pub trait Farm {
+    /// The rows of every host: (host, rows or why it could not be reached).
+    fn rows(&mut self) -> Vec<(Option<String>, Result<Vec<Row>, String>)>;
+    fn send(&mut self, name: &str, text: &str) -> Result<String, String>;
+    fn exchanges(&mut self, name: &str, last: usize) -> Result<Vec<Exchange>, String>;
+    fn interrupt(&mut self, name: &str) -> Result<String, String>;
+    fn now(&self) -> u64;
+    fn sleep(&mut self, secs: u64);
+}
+
+const MAX_WAIT: u64 = 50;
+const POLL: u64 = 3;
+const TASK_TTL: u64 = 24 * 3600;
+/// Transcript stamps come from the session's host: allow for its clock.
+const CLOCK_SLACK: u64 = 30;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum State {
+    Idle,
+    Busy(String),
+    Waiting,
+    Suspended,
+    Stopped,
+    Unreachable(String),
+}
+
+impl State {
+    fn from_row(state: &str) -> State {
+        match state {
+            "idle" => State::Idle,
+            "suspended" => State::Suspended,
+            s if s.contains("waiting for your answer") => State::Waiting,
+            s => State::Busy(s.strip_prefix("busy: ").unwrap_or(s).to_string()),
+        }
+    }
+
+    fn word(&self) -> String {
+        match self {
+            State::Idle => "idle".into(),
+            State::Busy(why) => format!("busy ({})", why),
+            State::Waiting => "waiting for an answer on its screen".into(),
+            State::Suspended => "suspended".into(),
+            State::Stopped => "stopped".into(),
+            State::Unreachable(e) => format!("host unreachable ({})", e),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Task {
+    pub id: String,
+    pub session: String,
+    pub text: String,
+    pub since: u64,
+    pub done: bool,
+}
+
+pub struct Server<F: Farm> {
+    farm: F,
+    cfg: McpCfg,
+    /// Exposed session names.
+    sessions: Vec<String>,
+    tasks: Vec<Task>,
+    tasks_file: Option<PathBuf>,
+    audit_file: Option<PathBuf>,
+    who: String,
+    sends: HashMap<String, Vec<u64>>,
+    next: u64,
+}
+
+fn text_result(text: impl Into<String>) -> Value {
+    json!({ "content": [{ "type": "text", "text": text.into() }], "isError": false })
+}
+
+fn error_result(text: impl Into<String>) -> Value {
+    json!({ "content": [{ "type": "text", "text": text.into() }], "isError": true })
+}
+
+fn ago(secs: u64) -> String {
+    match secs {
+        s if s < 60 => format!("{}s", s),
+        s if s < 3600 => format!("{}m", s / 60),
+        s if s < 86400 => format!("{}h", s / 3600),
+        s => format!("{}d", s / 86400),
+    }
+}
+
+/// One line of list_sessions. A stopped session, or a suspended one whose
+/// last use is unknown (0), says nothing of it.
+fn describe(name: &str, state: &State, host: Option<String>, idle: u64) -> String {
+    let host = host.map(|h| format!(", on {}", h)).unwrap_or_default();
+    let known = match state {
+        State::Stopped | State::Unreachable(_) => false,
+        State::Suspended => idle > 0,
+        _ => true,
+    };
+    let idle = if known { format!(", last used {} ago", ago(idle)) } else { String::new() };
+    format!("{}: {}{}{}", name, state.word(), host, idle)
+}
+
+fn first_line(s: &str, max: usize) -> String {
+    let line = s.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+    reply::truncate(line, max).lines().next().unwrap_or("").to_string()
+}
+
+fn tools() -> Value {
+    let name = json!({ "type": "string", "description": "Session name, as list_sessions gives it" });
+    json!([
+        { "name": "list_sessions", "description": "List the Claude Code sessions and their state.",
+          "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "get_session", "description": "State of one session, its pending task and its last exchanges.",
+          "inputSchema": { "type": "object", "properties": { "name": name }, "required": ["name"] } },
+        { "name": "send_message", "description": "Send a message to a session, as if typed in it. Waits up to wait_seconds for the reply; if it takes longer, returns a task_id for get_task.",
+          "inputSchema": { "type": "object", "properties": {
+              "name": name,
+              "text": { "type": "string" },
+              "wait_seconds": { "type": "integer", "minimum": 0, "maximum": MAX_WAIT },
+              "queue_if_busy": { "type": "boolean", "description": "Queue it if the session is busy, instead of refusing" } },
+            "required": ["name", "text"] } },
+        { "name": "get_task", "description": "The reply to a message sent earlier, waiting up to wait_seconds for it.",
+          "inputSchema": { "type": "object", "properties": {
+              "task_id": { "type": "string" },
+              "wait_seconds": { "type": "integer", "minimum": 0, "maximum": MAX_WAIT } },
+            "required": ["task_id"] } },
+        { "name": "get_transcript", "description": "The last exchanges of a session, as plain text.",
+          "inputSchema": { "type": "object", "properties": {
+              "name": name, "last_n": { "type": "integer", "minimum": 1, "maximum": 20 } },
+            "required": ["name"] } },
+        { "name": "interrupt_session", "description": "Stop the turn a session is running, as pressing Escape.",
+          "inputSchema": { "type": "object", "properties": { "name": name }, "required": ["name"] } }
+    ])
+}
+
+impl<F: Farm> Server<F> {
+    pub fn new(farm: F, cfg: McpCfg, sessions: Vec<String>) -> Self {
+        Server { farm, cfg, sessions, tasks: Vec::new(), tasks_file: None, audit_file: None, who: "-".into(), sends: HashMap::new(), next: 0 }
+    }
+
+    /// Keeps tasks in `tasks` (loading those there, if young enough) and the
+    /// audit log in `audit`, on behalf of `who`.
+    pub fn persist(mut self, tasks: PathBuf, audit: PathBuf, who: &str) -> Self {
+        let now = self.farm.now();
+        self.tasks = std::fs::read_to_string(&tasks)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Vec<Task>>(&t).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|t| now.saturating_sub(t.since) < TASK_TTL)
+            .collect();
+        self.tasks_file = Some(tasks);
+        self.audit_file = Some(audit);
+        self.who = who.to_string();
+        self
+    }
+
+    fn save_tasks(&mut self) {
+        let now = self.farm.now();
+        self.tasks.retain(|t| now.saturating_sub(t.since) < TASK_TTL);
+        if let Some(f) = &self.tasks_file {
+            if let Ok(text) = serde_json::to_string(&self.tasks) {
+                let tmp = f.with_extension("tmp");
+                if std::fs::write(&tmp, text).is_ok() {
+                    let _ = std::fs::rename(&tmp, f);
+                }
+            }
+        }
+    }
+
+    fn audit(&self, tool: &str, session: &str, text: &str) {
+        let Some(f) = &self.audit_file else { return };
+        let when = chrono_like(self.farm.now());
+        let text: String = text.chars().take(200).collect::<String>().replace(['\n', '\t'], " ");
+        let line = format!("{}\t{}\t{}\t{}\t{}\n", when, self.who, tool, session, text);
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(f) {
+            let _ = file.write_all(line.as_bytes());
+        }
+    }
+
+    /// The exposed session called `name` (case does not matter), by its
+    /// configured spelling.
+    fn session(&self, name: &str) -> Result<String, String> {
+        self.sessions
+            .iter()
+            .find(|s| s.as_str() == name || s.to_lowercase() == name.to_lowercase())
+            .cloned()
+            .ok_or_else(|| format!("no session called '{}'", name))
+    }
+
+    /// The state of every exposed session, and the host it lives on.
+    fn states(&mut self) -> Vec<(String, State, Option<String>, u64)> {
+        let mut out = Vec::new();
+        let mut seen = Vec::new();
+        let mut down: Vec<(Option<String>, String)> = Vec::new();
+        for (host, rows) in self.farm.rows() {
+            match rows {
+                Ok(rows) => {
+                    for r in rows {
+                        if self.sessions.contains(&r.name) {
+                            seen.push(r.name.clone());
+                            out.push((r.name.clone(), State::from_row(&r.state), host.clone(), r.idle_secs));
+                        }
+                    }
+                }
+                Err(e) => down.push((host, e)),
+            }
+        }
+        for s in &self.sessions {
+            if !seen.contains(s) {
+                // Not running anywhere that answered: stopped, unless a
+                // host could not be asked; then it may be there.
+                let st = match down.first() {
+                    Some((_, e)) => State::Unreachable(e.clone()),
+                    None => State::Stopped,
+                };
+                out.push((s.clone(), st, None, 0));
+            }
+        }
+        out
+    }
+
+    fn state_of(&mut self, name: &str) -> State {
+        self.states().into_iter().find(|(n, ..)| n == name).map(|(_, s, ..)| s).unwrap_or(State::Stopped)
+    }
+
+    /// Looks for the task's answer: Some(reply text) once its turn is over.
+    fn check(&mut self, t: &Task) -> Result<Option<String>, String> {
+        let all = self.farm.exchanges(&t.session, 10)?;
+        let Some(ex) = reply::answer_to(&all, &t.text, t.since.saturating_sub(CLOCK_SLACK)).cloned() else {
+            return Ok(None);
+        };
+        if !ex.done {
+            // A turn cut short never writes end_turn: it is over once the
+            // session is free again.
+            if !matches!(self.state_of(&t.session), State::Idle | State::Suspended) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(self.render(&ex)))
+    }
+
+    fn render(&self, ex: &Exchange) -> String {
+        let mut out = if ex.reply.is_empty() { "(no text in the reply)".to_string() } else { reply::truncate(&ex.reply, self.cfg.max_response_chars) };
+        if !ex.tools.is_empty() {
+            out.push_str(&format!("\n[tools used: {}]", reply::tools_summary(&ex.tools)));
+        }
+        if !ex.done {
+            out.push_str("\n[the turn was cut short]");
+        }
+        out
+    }
+
+    /// Waits up to `wait` seconds for the task's answer.
+    fn await_task(&mut self, id: &str, wait: u64) -> Value {
+        let Some(t) = self.tasks.iter().find(|t| t.id == id).cloned() else {
+            return error_result(format!("no task {}", id));
+        };
+        let start = self.farm.now();
+        loop {
+            match self.check(&t) {
+                Ok(Some(reply)) => {
+                    if let Some(task) = self.tasks.iter_mut().find(|x| x.id == id) {
+                        task.done = true;
+                    }
+                    self.save_tasks();
+                    return text_result(format!("status: done\n{}", reply));
+                }
+                Ok(None) => {}
+                Err(e) => return error_result(format!("cannot read the reply of '{}': {}", t.session, e)),
+            }
+            if self.farm.now().saturating_sub(start) + POLL > wait {
+                let state = self.state_of(&t.session).word();
+                let elapsed = self.farm.now().saturating_sub(t.since);
+                return text_result(format!(
+                    "status: running\ntask_id: {}\nsession: {} ({})\nelapsed: {}\nAsk again with get_task.",
+                    t.id, t.session, state, ago(elapsed)
+                ));
+            }
+            self.farm.sleep(POLL);
+        }
+    }
+
+    fn rate_ok(&mut self, session: &str) -> bool {
+        let now = self.farm.now();
+        let v = self.sends.entry(session.to_string()).or_default();
+        v.retain(|t| now.saturating_sub(*t) < 60);
+        if v.len() >= self.cfg.max_sends_per_minute {
+            return false;
+        }
+        v.push(now);
+        true
+    }
+
+    fn send_message(&mut self, args: &Value) -> Value {
+        let name = match self.session(args["name"].as_str().unwrap_or("")) {
+            Ok(n) => n,
+            Err(e) => return error_result(e),
+        };
+        let text = args["text"].as_str().unwrap_or("").trim().to_string();
+        if text.is_empty() {
+            return error_result("the message is empty");
+        }
+        if text.chars().count() > self.cfg.max_text_chars {
+            return error_result(format!("the message is longer than {} characters", self.cfg.max_text_chars));
+        }
+        let queue = args["queue_if_busy"].as_bool().unwrap_or(false);
+        let wait = args["wait_seconds"].as_u64().unwrap_or(self.cfg.default_wait_seconds).min(MAX_WAIT);
+        self.audit("send_message", &name, &text);
+
+        let state = self.state_of(&name);
+        match &state {
+            State::Waiting => return error_result(format!("'{}' is waiting for an answer on its screen; it takes no messages until someone answers it there", name)),
+            State::Stopped | State::Unreachable(_) => return error_result(format!("'{}' is {}", name, state.word())),
+            State::Busy(_) if !queue => return error_result(format!("'{}' is {}; send it with queue_if_busy to queue it", name, state.word())),
+            _ => {}
+        }
+        let pending = self.tasks.iter().filter(|t| t.session == name && !t.done).count();
+        if pending > 0 && !queue {
+            return error_result(format!("'{}' has a message of ours still running; ask for it with get_task, or use queue_if_busy", name));
+        }
+        if pending >= 3 {
+            return error_result(format!("'{}' already has 3 messages queued", name));
+        }
+        if !self.rate_ok(&name) {
+            return error_result(format!("too many messages to '{}' in the last minute", name));
+        }
+        let since = self.farm.now();
+        if let Err(e) = self.farm.send(&name, &text) {
+            return error_result(format!("could not send it: {}", e));
+        }
+        self.next += 1;
+        let id = format!("t{}-{}", since, self.next);
+        self.tasks.push(Task { id: id.clone(), session: name, text, since, done: false });
+        self.save_tasks();
+        self.await_task(&id, wait)
+    }
+
+    fn list_sessions(&mut self) -> Value {
+        self.audit("list_sessions", "-", "");
+        let lines: Vec<String> = self
+            .states()
+            .into_iter()
+            .map(|(n, s, host, idle)| describe(&n, &s, host, idle))
+            .collect();
+        text_result(lines.join("\n"))
+    }
+
+    fn get_session(&mut self, args: &Value) -> Value {
+        let name = match self.session(args["name"].as_str().unwrap_or("")) {
+            Ok(n) => n,
+            Err(e) => return error_result(e),
+        };
+        self.audit("get_session", &name, "");
+        let state = self.state_of(&name);
+        let mut out = format!("{}: {}", name, state.word());
+        for t in self.tasks.iter().filter(|t| t.session == name && !t.done) {
+            out.push_str(&format!("\npending task {}: \"{}\"", t.id, first_line(&t.text, 80)));
+        }
+        if let Ok(all) = self.farm.exchanges(&name, 3) {
+            for e in &all {
+                out.push_str(&format!("\n- asked: {}\n  answered: {}", first_line(&e.prompt, 100), first_line(&e.reply, 300)));
+            }
+        }
+        text_result(out)
+    }
+
+    fn get_transcript(&mut self, args: &Value) -> Value {
+        let name = match self.session(args["name"].as_str().unwrap_or("")) {
+            Ok(n) => n,
+            Err(e) => return error_result(e),
+        };
+        self.audit("get_transcript", &name, "");
+        let n = args["last_n"].as_u64().unwrap_or(5).clamp(1, 20) as usize;
+        match self.farm.exchanges(&name, n) {
+            Ok(all) if all.is_empty() => text_result(format!("'{}' has no conversation yet", name)),
+            Ok(all) => {
+                let text = all.iter().map(|e| format!("USER: {}\n\nCLAUDE: {}", e.prompt.trim(), e.reply)).collect::<Vec<_>>().join("\n\n---\n\n");
+                text_result(reply::truncate(&text, self.cfg.max_response_chars))
+            }
+            Err(e) => error_result(e),
+        }
+    }
+
+    fn interrupt_session(&mut self, args: &Value) -> Value {
+        let name = match self.session(args["name"].as_str().unwrap_or("")) {
+            Ok(n) => n,
+            Err(e) => return error_result(e),
+        };
+        self.audit("interrupt_session", &name, "");
+        match self.farm.interrupt(&name) {
+            Ok(_) => text_result(format!("'{}' interrupted", name)),
+            Err(e) => error_result(e),
+        }
+    }
+
+    fn call(&mut self, tool: &str, args: &Value) -> Value {
+        match tool {
+            "list_sessions" => self.list_sessions(),
+            "get_session" => self.get_session(args),
+            "send_message" => self.send_message(args),
+            "get_task" => {
+                let id = args["task_id"].as_str().unwrap_or("").to_string();
+                self.audit("get_task", "-", &id);
+                let wait = args["wait_seconds"].as_u64().unwrap_or(0).min(MAX_WAIT);
+                self.await_task(&id, wait)
+            }
+            "get_transcript" => self.get_transcript(args),
+            "interrupt_session" => self.interrupt_session(args),
+            other => error_result(format!("no tool called '{}'", other)),
+        }
+    }
+
+    /// Answers one JSON-RPC message; None for notifications.
+    pub fn handle(&mut self, msg: &Value) -> Option<Value> {
+        let id = msg.get("id").cloned()?;
+        let method = msg["method"].as_str().unwrap_or("");
+        let result = match method {
+            "initialize" => {
+                let version = msg.pointer("/params/protocolVersion").and_then(Value::as_str).unwrap_or("2025-06-18");
+                json!({
+                    "protocolVersion": version,
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "ccfarm", "version": env!("CARGO_PKG_VERSION") },
+                    "instructions": "Talk to the user's Claude Code sessions. Replies may take minutes: when send_message says running, ask again with get_task."
+                })
+            }
+            "ping" => json!({}),
+            "tools/list" => json!({ "tools": tools() }),
+            "tools/call" => {
+                let tool = msg.pointer("/params/name").and_then(Value::as_str).unwrap_or("");
+                let args = msg.pointer("/params/arguments").cloned().unwrap_or(json!({}));
+                self.call(tool, &args)
+            }
+            _ => return Some(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": format!("unknown method {}", method) } })),
+        };
+        Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+    }
+
+    /// Serves until the input ends.
+    pub fn serve(&mut self, input: impl BufRead, mut output: impl Write) -> std::io::Result<()> {
+        for line in input.lines() {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let reply = match serde_json::from_str::<Value>(&line) {
+                Ok(msg) => self.handle(&msg),
+                Err(e) => Some(json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": e.to_string() } })),
+            };
+            if let Some(r) = reply {
+                writeln!(output, "{}", r)?;
+                output.flush()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// "2026-12-11T10:00:00Z" from seconds since the epoch.
+fn chrono_like(secs: u64) -> String {
+    let days = (secs / 86400) as i64;
+    let rem = secs % 86400;
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", y, m, d, rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
+/// The real farm: this host's rows read here, the rest through ccfarm
+/// itself, which routes each session to the host it lives on. Run as a
+/// child process so nothing it prints mixes with the protocol on stdout.
+pub struct RealFarm {
+    pub cfg: crate::config::Config,
+}
+
+fn run_self(args: &[&str]) -> Result<String, String> {
+    let out = std::process::Command::new(crate::paths::self_exe())
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if err.is_empty() { "failed".into() } else { err })
+    }
+}
+
+impl Farm for RealFarm {
+    fn rows(&mut self) -> Vec<(Option<String>, Result<Vec<Row>, String>)> {
+        crate::suspend::farm_rows(&self.cfg)
+    }
+    fn send(&mut self, name: &str, text: &str) -> Result<String, String> {
+        run_self(&["send", name, text, "--as-user"])
+    }
+    fn exchanges(&mut self, name: &str, last: usize) -> Result<Vec<Exchange>, String> {
+        let out = run_self(&["reply", name, "--last", &last.to_string()])?;
+        serde_json::from_str(&out).map_err(|e| format!("bad reply from ccfarm: {}", e))
+    }
+    fn interrupt(&mut self, name: &str) -> Result<String, String> {
+        run_self(&["interrupt", name])
+    }
+    fn now(&self) -> u64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    }
+    fn sleep(&mut self, secs: u64) {
+        std::thread::sleep(std::time::Duration::from_secs(secs));
+    }
+}
+
+/// `ccfarm mcp`: serves on stdin/stdout.
+pub fn run(who: Option<&str>) -> anyhow::Result<()> {
+    let cfg = crate::config::Config::load(None)?;
+    let sessions = cfg.mcp_sessions();
+    let mcp = cfg.mcp.clone();
+    let state = crate::paths::state_dir();
+    std::fs::create_dir_all(&state).ok();
+    let mut server = Server::new(RealFarm { cfg }, mcp, sessions).persist(
+        state.join("tasks.json"),
+        state.join("mcp-audit.log"),
+        who.unwrap_or("-"),
+    );
+    let stdin = std::io::stdin();
+    server.serve(stdin.lock(), std::io::stdout())?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    /// A farm of two sessions whose replies the test scripts.
+    struct Fake {
+        clock: Cell<u64>,
+        states: HashMap<String, String>,
+        sent: Vec<(String, String)>,
+        /// The exchange each session shows once `ready_at` is reached.
+        answer: Option<(String, Exchange, u64)>,
+        host_down: bool,
+        interrupted: Vec<String>,
+    }
+
+    impl Fake {
+        fn new() -> Fake {
+            let mut states = HashMap::new();
+            states.insert("alpha".to_string(), "idle".to_string());
+            states.insert("Beta".to_string(), "busy: working".to_string());
+            Fake { clock: Cell::new(1000), states, sent: Vec::new(), answer: None, host_down: false, interrupted: Vec::new() }
+        }
+    }
+
+    impl Farm for Fake {
+        fn rows(&mut self) -> Vec<(Option<String>, Result<Vec<Row>, String>)> {
+            let rows = self.states.iter().map(|(n, s)| Row { name: n.clone(), kib: 1, idle_secs: 120, state: s.clone() }).collect();
+            let mut v = vec![(Some("h1".to_string()), Ok(rows))];
+            if self.host_down {
+                v.push((Some("h2".to_string()), Err("timeout".to_string())));
+            }
+            v
+        }
+        fn send(&mut self, name: &str, text: &str) -> Result<String, String> {
+            self.sent.push((name.into(), text.into()));
+            Ok(String::new())
+        }
+        fn exchanges(&mut self, name: &str, _last: usize) -> Result<Vec<Exchange>, String> {
+            Ok(match &self.answer {
+                Some((n, e, at)) if n == name && self.clock.get() >= *at => vec![e.clone()],
+                _ => Vec::new(),
+            })
+        }
+        fn interrupt(&mut self, name: &str) -> Result<String, String> {
+            self.interrupted.push(name.into());
+            Ok(String::new())
+        }
+        fn now(&self) -> u64 {
+            self.clock.get()
+        }
+        fn sleep(&mut self, secs: u64) {
+            self.clock.set(self.clock.get() + secs);
+        }
+    }
+
+    fn server(f: Fake) -> Server<Fake> {
+        let mut sessions = vec!["alpha".to_string(), "Beta".to_string(), "gamma".to_string()];
+        sessions.sort();
+        Server::new(f, McpCfg::default(), sessions)
+    }
+
+    fn call(s: &mut Server<Fake>, tool: &str, args: Value) -> (bool, String) {
+        let r = s.handle(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":tool,"arguments":args}})).unwrap();
+        let res = &r["result"];
+        (res["isError"].as_bool().unwrap(), res["content"][0]["text"].as_str().unwrap().to_string())
+    }
+
+    fn answered(prompt: &str, reply: &str, at: u64, done: bool) -> Exchange {
+        Exchange { prompt: prompt.into(), reply: reply.into(), tools: vec![("Edit".into(), 2)], at: Some(at), done }
+    }
+
+    #[test]
+    fn initialize_and_list_tools() {
+        let mut s = server(Fake::new());
+        let r = s.handle(&json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-03-26"}})).unwrap();
+        assert_eq!(r["result"]["protocolVersion"], "2025-03-26");
+        assert!(r["result"]["capabilities"]["tools"].is_object());
+        assert!(s.handle(&json!({"jsonrpc":"2.0","method":"notifications/initialized"})).is_none());
+        let r = s.handle(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).unwrap();
+        let names: Vec<&str> = r["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["list_sessions", "get_session", "send_message", "get_task", "get_transcript", "interrupt_session"]);
+        let r = s.handle(&json!({"jsonrpc":"2.0","id":2,"method":"nope"})).unwrap();
+        assert_eq!(r["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn sessions_are_listed_with_their_state_and_unknown_ones_as_stopped() {
+        let mut s = server(Fake::new());
+        let (err, text) = call(&mut s, "list_sessions", json!({}));
+        assert!(!err);
+        assert!(text.contains("alpha: idle, on h1, last used 2m ago"), "{}", text);
+        assert!(text.contains("Beta: busy (working), on h1"), "{}", text);
+        assert!(text.contains("gamma: stopped"), "{}", text);
+    }
+
+    #[test]
+    fn a_suspended_session_without_a_known_last_use_says_nothing_of_it() {
+        let mut f = Fake::new();
+        f.states.insert("alpha".into(), "suspended".into());
+        let mut s = server(f);
+        assert_eq!(describe("alpha", &State::Suspended, Some("h1".into()), 0), "alpha: suspended, on h1");
+        assert_eq!(describe("alpha", &State::Suspended, None, 3600), "alpha: suspended, last used 1h ago");
+        let (_, text) = call(&mut s, "list_sessions", json!({}));
+        assert!(text.contains("alpha: suspended, on h1, last used 2m ago"), "{}", text);
+    }
+
+    #[test]
+    fn with_a_host_down_a_missing_session_is_unreachable_not_stopped() {
+        let mut f = Fake::new();
+        f.host_down = true;
+        let mut s = server(f);
+        let (_, text) = call(&mut s, "list_sessions", json!({}));
+        assert!(text.contains("gamma: host unreachable (timeout)"), "{}", text);
+    }
+
+    #[test]
+    fn a_quick_reply_comes_back_at_once() {
+        let mut f = Fake::new();
+        f.answer = Some(("alpha".into(), answered("hola", "Hecho.", 1001, true), 1003));
+        let mut s = server(f);
+        let (err, text) = call(&mut s, "send_message", json!({"name":"ALPHA","text":" hola ","wait_seconds":20}));
+        assert!(!err, "{}", text);
+        assert_eq!(text, "status: done\nHecho.\n[tools used: Edit ×2]");
+        assert_eq!(s.farm.sent, vec![("alpha".to_string(), "hola".to_string())]);
+    }
+
+    #[test]
+    fn a_slow_reply_becomes_a_task_to_ask_for_later() {
+        let mut f = Fake::new();
+        f.answer = Some(("alpha".into(), answered("hola", "Por fin.", 1010, true), 1040));
+        let mut s = server(f);
+        let (err, text) = call(&mut s, "send_message", json!({"name":"alpha","text":"hola","wait_seconds":10}));
+        assert!(!err);
+        assert!(text.starts_with("status: running\ntask_id: t1000-1\n"), "{}", text);
+        // Still running when asked without waiting.
+        let (_, text) = call(&mut s, "get_task", json!({"task_id":"t1000-1"}));
+        assert!(text.starts_with("status: running"), "{}", text);
+        // A second message is refused while ours runs.
+        let (err, text) = call(&mut s, "send_message", json!({"name":"alpha","text":"otra"}));
+        assert!(err && text.contains("get_task"), "{}", text);
+        let (_, text) = call(&mut s, "get_task", json!({"task_id":"t1000-1","wait_seconds":50}));
+        assert!(text.starts_with("status: done\nPor fin."), "{}", text);
+        let (err, text) = call(&mut s, "get_task", json!({"task_id":"nope"}));
+        assert!(err && text.contains("no task"));
+    }
+
+    #[test]
+    fn the_reply_must_be_to_our_message_and_after_it() {
+        let mut f = Fake::new();
+        // An old exchange with the same text, long before the send.
+        f.answer = Some(("alpha".into(), answered("hola", "viejo", 100, true), 0));
+        let mut s = server(f);
+        let (_, text) = call(&mut s, "send_message", json!({"name":"alpha","text":"hola","wait_seconds":0}));
+        assert!(text.starts_with("status: running"), "{}", text);
+    }
+
+    #[test]
+    fn a_turn_cut_short_counts_as_over_once_the_session_is_free() {
+        let mut f = Fake::new();
+        f.answer = Some(("alpha".into(), answered("hola", "A medias", 1001, false), 1000));
+        let mut s = server(f);
+        let (_, text) = call(&mut s, "send_message", json!({"name":"alpha","text":"hola","wait_seconds":5}));
+        assert!(text.starts_with("status: done\nA medias"), "{}", text);
+        assert!(text.ends_with("[the turn was cut short]"));
+    }
+
+    #[test]
+    fn busy_waiting_stopped_and_unknown_sessions_get_no_text_blindly() {
+        let mut f = Fake::new();
+        f.states.insert("alpha".into(), "busy: waiting for your answer".into());
+        let mut s = server(f);
+        let (err, text) = call(&mut s, "send_message", json!({"name":"alpha","text":"x"}));
+        assert!(err && text.contains("waiting for an answer"), "{}", text);
+        let (err, text) = call(&mut s, "send_message", json!({"name":"Beta","text":"x"}));
+        assert!(err && text.contains("queue_if_busy"), "{}", text);
+        let (err, _) = call(&mut s, "send_message", json!({"name":"gamma","text":"x"}));
+        assert!(err);
+        let (err, text) = call(&mut s, "send_message", json!({"name":"delta","text":"x"}));
+        assert!(err && text.contains("no session called 'delta'"));
+        assert!(s.farm.sent.is_empty());
+        // Queued on request.
+        let (err, _) = call(&mut s, "send_message", json!({"name":"Beta","text":"x","queue_if_busy":true,"wait_seconds":0}));
+        assert!(!err);
+        assert_eq!(s.farm.sent.len(), 1);
+    }
+
+    #[test]
+    fn empty_long_and_too_frequent_messages_are_refused() {
+        let mut s = server(Fake::new());
+        assert!(call(&mut s, "send_message", json!({"name":"alpha","text":"  "})).0);
+        let long = "x".repeat(8001);
+        assert!(call(&mut s, "send_message", json!({"name":"alpha","text":long})).0);
+        s.cfg.max_sends_per_minute = 1;
+        let (err, _) = call(&mut s, "send_message", json!({"name":"Beta","text":"1","queue_if_busy":true,"wait_seconds":0}));
+        assert!(!err);
+        let (err, text) = call(&mut s, "send_message", json!({"name":"Beta","text":"2","queue_if_busy":true,"wait_seconds":0}));
+        assert!(err && text.contains("too many"), "{}", text);
+    }
+
+    #[test]
+    fn long_replies_are_cut() {
+        let mut f = Fake::new();
+        f.answer = Some(("alpha".into(), answered("hola", &"y".repeat(50), 1001, true), 1000));
+        let mut s = server(f);
+        s.cfg.max_response_chars = 10;
+        let (_, text) = call(&mut s, "send_message", json!({"name":"alpha","text":"hola"}));
+        assert!(text.contains("yyyyyyyyyy\n[… 40 more characters]"), "{}", text);
+    }
+
+    #[test]
+    fn transcript_session_and_interrupt() {
+        let mut f = Fake::new();
+        f.answer = Some(("alpha".into(), answered("¿qué tal?", "Bien.\nMás.", 900, true), 0));
+        let mut s = server(f);
+        let (_, text) = call(&mut s, "get_transcript", json!({"name":"alpha"}));
+        assert_eq!(text, "USER: ¿qué tal?\n\nCLAUDE: Bien.\nMás.");
+        let (_, text) = call(&mut s, "get_session", json!({"name":"alpha"}));
+        assert_eq!(text, "alpha: idle\n- asked: ¿qué tal?\n  answered: Bien.");
+        let (err, _) = call(&mut s, "interrupt_session", json!({"name":"beta"}));
+        assert!(!err);
+        assert_eq!(s.farm.interrupted, vec!["Beta".to_string()]);
+    }
+
+    #[test]
+    fn tasks_and_audit_survive_on_disk() {
+        let dir = std::env::temp_dir().join(format!("ccfarm-mcp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tasks, audit) = (dir.join("tasks.json"), dir.join("audit.log"));
+        let mut s = server(Fake::new()).persist(tasks.clone(), audit.clone(), "someone");
+        call(&mut s, "send_message", json!({"name":"alpha","text":"línea uno\nlínea dos","wait_seconds":0}));
+        let log = std::fs::read_to_string(&audit).unwrap();
+        assert_eq!(log, "1970-01-01T00:16:40Z\tsomeone\tsend_message\talpha\tlínea uno línea dos\n");
+        // A new server finds the task; one older than a day is dropped.
+        let mut f = Fake::new();
+        f.answer = Some(("alpha".into(), answered("línea uno\nlínea dos", "ok", 1001, true), 0));
+        let mut s2 = server(f).persist(tasks.clone(), audit.clone(), "someone");
+        let (_, text) = call(&mut s2, "get_task", json!({"task_id":"t1000-1"}));
+        assert!(text.starts_with("status: done\nok"), "{}", text);
+        let f = Fake::new();
+        f.clock.set(1000 + TASK_TTL);
+        let s3 = server(f).persist(tasks, audit, "someone");
+        assert!(s3.tasks.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_stdio_loop_answers_line_by_line() {
+        let mut s = server(Fake::new());
+        let input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n\nnot json\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n";
+        let mut out = Vec::new();
+        s.serve(input.as_bytes(), &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], r#"{"id":1,"jsonrpc":"2.0","result":{}}"#);
+        assert!(lines[1].contains("-32700"));
+    }
+
+    #[test]
+    fn dates_for_the_log() {
+        assert_eq!(chrono_like(0), "1970-01-01T00:00:00Z");
+        assert_eq!(chrono_like(1796895839), "2026-12-10T09:43:59Z");
+    }
+}
