@@ -179,6 +179,29 @@ if mine and sys.stdin.readline():
         time.sleep(0.2)
 "#;
 
+/// The accessibility bus address in what `gdbus call ... org.a11y.Bus.GetAddress`
+/// prints: `('unix:path=...',)`.
+fn a11y_address(gdbus_out: &str) -> Option<String> {
+    let rest = gdbus_out.trim().strip_prefix("('")?;
+    let end = rest.find('\'')?;
+    Some(rest[..end].to_string()).filter(|a| !a.is_empty())
+}
+
+/// Where the accessibility bus is, asked of the session bus. Started from
+/// tmux or a service, AT-SPI may fail to find it on its own and abort, and
+/// the tab would be left open showing "process exited".
+fn a11y_bus() -> Option<String> {
+    if let Ok(a) = std::env::var("AT_SPI_BUS_ADDRESS") {
+        return Some(a);
+    }
+    let out = Command::new("gdbus")
+        .args(["call", "--session", "--dest", "org.a11y.Bus", "--object-path", "/org/a11y/bus", "--method", "org.a11y.Bus.GetAddress"])
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    a11y_address(&String::from_utf8_lossy(&out.stdout))
+}
+
 /// Closes the tab that shows `window`: kills its view session, which makes
 /// `ccfarm view` quit, and with GNOME Console also closes the tab it
 /// leaves behind.
@@ -190,8 +213,12 @@ pub fn close_view(title: &str, window: &str) {
         return kill();
     }
     use std::io::{BufRead, Write};
-    let child = Command::new("timeout")
-        .args(["20", "python3", "-I", "-c", CLOSE_TAB, title, window])
+    let mut cmd = Command::new("timeout");
+    cmd.args(["20", "python3", "-I", "-c", CLOSE_TAB, title, window]);
+    if let Some(a) = a11y_bus() {
+        cmd.env("AT_SPI_BUS_ADDRESS", a);
+    }
+    let child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -416,5 +443,18 @@ mod ptyxis_tests {
     #[test]
     fn ptyxis_is_a_known_terminal() {
         assert!(TERMINALS.contains(&"ptyxis"));
+    }
+}
+
+#[cfg(test)]
+mod a11y_tests {
+    use super::*;
+
+    #[test]
+    fn the_accessibility_bus_address_is_read_from_gdbus() {
+        let out = "('unix:path=/run/user/1000/at-spi/bus,guid=55f1',)\n";
+        assert_eq!(a11y_address(out).as_deref(), Some("unix:path=/run/user/1000/at-spi/bus,guid=55f1"));
+        assert_eq!(a11y_address(""), None);
+        assert_eq!(a11y_address("Error: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown"), None);
     }
 }
