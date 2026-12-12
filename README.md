@@ -42,6 +42,7 @@ Only `up` accepts `-f`; every other command uses the default file.
 tmux_session = "cc"
 remote_control_watch = true
 model = "claude-opus-4-8"   # default model, optional
+chrome = true                # Claude in Chrome on in every session (false: off), optional
 
 [[session]]
 path = "~/projects/api"

@@ -8,6 +8,7 @@ pub const TEMPLATE: &str = r#"# Claude Code sessions orchestrated by ccfarm.
 # tmux_session = "cc"        # name of the tmux session (optional)
 # remote_control_watch = true
 # model = "opus"             # default model for every session (optional)
+# chrome = true              # Claude in Chrome on (false: off) in every session (optional)
 #
 # [auto_suspend]             # free memory from idle sessions (optional)
 # enabled = true
@@ -40,6 +41,10 @@ pub struct Config {
     /// names belongs to Claude Code, not to ccfarm.
     #[serde(default)]
     pub model: Option<String>,
+    /// Claude in Chrome for every session that does not say otherwise:
+    /// `claude --chrome` or `--no-chrome`. Unset leaves Claude Code's default.
+    #[serde(default)]
+    pub chrome: Option<bool>,
     #[serde(default)]
     pub auto_suspend: AutoSuspend,
     #[serde(default, rename = "session")]
@@ -130,6 +135,8 @@ pub struct SessionCfg {
     pub name: Option<String>,
     /// Overrides the top-level `model` for this session alone.
     pub model: Option<String>,
+    /// Overrides the top-level `chrome` for this session alone.
+    pub chrome: Option<bool>,
     /// `false` keeps mem-watch away from this session.
     pub auto_suspend: Option<bool>,
     /// Host it must always live on.
@@ -148,6 +155,8 @@ pub struct Session {
     pub window: String,
     /// Already resolved: session override, else the file default, else None.
     pub model: Option<String>,
+    /// Claude in Chrome on or off; None leaves Claude Code's default.
+    pub chrome: Option<bool>,
     /// mem-watch may suspend it.
     pub auto_suspend: bool,
     /// Host it lives on; None when the farm has no hosts.
@@ -258,8 +267,9 @@ impl Config {
                 continue;
             }
             let model = s.model.clone().or_else(|| self.model.clone());
+            let chrome = s.chrome.or(self.chrome);
             let auto_suspend = s.auto_suspend.unwrap_or(true);
-            out.push(Session { dir, name, window, model, auto_suspend, host, local, prefer: s.prefer.clone() });
+            out.push(Session { dir, name, window, model, chrome, auto_suspend, host, local, prefer: s.prefer.clone() });
         }
         out
     }
@@ -316,6 +326,29 @@ pin = "alpha"
         p.insert("elsewhere".into(), "beta".into());
         p.insert("pinned".into(), "beta".into());
         p
+    }
+
+    #[test]
+    fn chrome_is_the_file_default_unless_a_session_says_otherwise() {
+        let c: Config = toml::from_str(
+            r#"
+chrome = true
+[[session]]
+path = "/tmp"
+name = "a"
+[[session]]
+path = "/tmp"
+name = "b"
+chrome = false
+"#,
+        )
+        .unwrap();
+        let all = c.resolve_with(None, &crate::farm::Placement::new());
+        assert_eq!(all[0].chrome, Some(true));
+        assert_eq!(all[1].chrome, Some(false));
+        // Not said anywhere: Claude Code's own default.
+        let c: Config = toml::from_str("[[session]]\npath = \"/tmp\"\n").unwrap();
+        assert_eq!(c.resolve_with(None, &crate::farm::Placement::new())[0].chrome, None);
     }
 
     #[test]

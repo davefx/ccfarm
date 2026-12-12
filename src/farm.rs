@@ -446,6 +446,7 @@ mod tests {
             name: name.into(),
             window: name.into(),
             model: None,
+            chrome: None,
             auto_suspend: true,
             host: host.map(str::to_string),
             local,

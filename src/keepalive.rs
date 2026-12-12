@@ -64,6 +64,16 @@ fn should_resume(found: bool, marked: bool, any_left: bool) -> bool {
     found || (marked && any_left)
 }
 
+/// Adds Claude in Chrome on or off, when the session says which.
+fn with_chrome(mut args: Vec<String>, chrome: Option<bool>) -> Vec<String> {
+    match chrome {
+        Some(true) => args.push("--chrome".into()),
+        Some(false) => args.push("--no-chrome".into()),
+        None => {}
+    }
+    args
+}
+
 fn marker(dir: &Path, name: &str) -> PathBuf {
     let key: String = format!("{}#{}", dir.display(), name)
         .chars()
@@ -105,7 +115,7 @@ fn shell() -> ! {
     std::process::exit(1);
 }
 
-pub fn run(dir: &Path, name: &str, model: Option<&str>) -> Result<()> {
+pub fn run(dir: &Path, name: &str, model: Option<&str>, chrome: Option<bool>) -> Result<()> {
     std::env::set_current_dir(dir)?;
     std::fs::create_dir_all(paths::state_dir()).ok();
 
@@ -139,7 +149,7 @@ pub fn run(dir: &Path, name: &str, model: Option<&str>) -> Result<()> {
             let _ = std::fs::remove_file(&flag);
             println!("[ccfarm] '{}': starting as a copy of its conversation (new session id).", name);
         }
-        let args = claude_args(found.as_deref(), resume, name, model, fork);
+        let args = with_chrome(claude_args(found.as_deref(), resume, name, model, fork), chrome);
 
         let start = Instant::now();
         // Force session persistence on every start and restart, so Remote
@@ -262,6 +272,13 @@ mod tests {
         assert!(!should_resume(false, true, false));
         // Never ran: created.
         assert!(!should_resume(false, false, true));
+    }
+
+    #[test]
+    fn chrome_is_turned_on_or_off_only_when_asked() {
+        assert_eq!(with_chrome(vec!["-n".into()], Some(true)), vec!["-n", "--chrome"]);
+        assert_eq!(with_chrome(vec!["-n".into()], Some(false)), vec!["-n", "--no-chrome"]);
+        assert_eq!(with_chrome(vec!["-n".into()], None), vec!["-n"]);
     }
 
     #[test]

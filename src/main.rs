@@ -150,6 +150,12 @@ enum Cmd {
         name: String,
         #[arg(long)]
         model: Option<String>,
+        /// Start claude with --chrome
+        #[arg(long, conflicts_with = "no_chrome")]
+        chrome: bool,
+        /// Start claude with --no-chrome
+        #[arg(long)]
+        no_chrome: bool,
     },
     /// Give a session an order, waking it up first if it is suspended.
     /// Sent from another session, the message says who it comes from
@@ -337,7 +343,10 @@ fn execute(cmd: Cmd) -> Result<()> {
         Cmd::AgentInstall => agent::install(),
         Cmd::AgentUninstall => agent::uninstall(),
         Cmd::View { window } => view(&window),
-        Cmd::Keepalive { dir, name, model } => keepalive::run(&dir, &name, model.as_deref()),
+        Cmd::Keepalive { dir, name, model, chrome, no_chrome } => {
+            let chrome = if chrome { Some(true) } else if no_chrome { Some(false) } else { None };
+            keepalive::run(&dir, &name, model.as_deref(), chrome)
+        }
         Cmd::Rcwatch => {
             rcwatch::run(&tmux_session());
             Ok(())
@@ -360,6 +369,11 @@ fn keepalive_command(s: &Session) -> String {
     if let Some(m) = &s.model {
         kargs.push("--model");
         kargs.push(m);
+    }
+    match s.chrome {
+        Some(true) => kargs.push("--chrome"),
+        Some(false) => kargs.push("--no-chrome"),
+        None => {}
     }
     self_command(&kargs)
 }
@@ -683,4 +697,30 @@ fn doctor() -> Result<()> {
     println!("== Running");
     suspend::list(false)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(chrome: Option<bool>) -> Session {
+        Session {
+            dir: "/p".into(),
+            name: "a".into(),
+            window: "a".into(),
+            model: Some("opus".into()),
+            chrome,
+            auto_suspend: true,
+            host: None,
+            local: true,
+            prefer: None,
+        }
+    }
+
+    #[test]
+    fn the_window_runs_keepalive_with_the_sessions_chrome_choice() {
+        assert!(keepalive_command(&session(Some(true))).ends_with("'--model' 'opus' '--chrome'"));
+        assert!(keepalive_command(&session(Some(false))).ends_with("'--model' 'opus' '--no-chrome'"));
+        assert!(keepalive_command(&session(None)).ends_with("'--model' 'opus'"));
+    }
 }
