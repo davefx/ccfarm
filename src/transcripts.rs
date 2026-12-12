@@ -18,6 +18,15 @@ pub(crate) fn project_dir(dir: &Path) -> PathBuf {
     base.join("projects").join(key)
 }
 
+/// Whether the project folder `project` (see `project_dir`) holds any
+/// conversation at all: Claude Code purges old transcripts, leaving only
+/// the folder and its memory.
+pub(crate) fn has_conversations(project: &Path) -> bool {
+    std::fs::read_dir(project).map_or(false, |entries| {
+        entries.flatten().any(|e| e.path().extension().and_then(|x| x.to_str()) == Some("jsonl"))
+    })
+}
+
 /// Decodes the JSON string that starts right after an opening quote.
 fn json_string(s: &str) -> Option<String> {
     let mut out = String::new();
@@ -341,6 +350,17 @@ mod tests {
         assert_eq!(tail_lines(&f, 10), vec!["third"]);
         assert_eq!(tail_lines(&f, 1000), vec!["first line", "second", "third"]);
         assert!(tail_lines(&dir.join("missing"), 10).is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_project_has_conversations_only_with_a_transcript_in_it() {
+        let dir = std::env::temp_dir().join(format!("ccfarm-any-{}", std::process::id()));
+        assert!(!has_conversations(&dir), "no folder at all");
+        std::fs::create_dir_all(dir.join("memory")).unwrap();
+        assert!(!has_conversations(&dir), "only the memory left");
+        std::fs::write(dir.join("abc.jsonl"), "").unwrap();
+        assert!(has_conversations(&dir));
         std::fs::remove_dir_all(&dir).ok();
     }
 

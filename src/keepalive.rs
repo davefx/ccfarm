@@ -56,6 +56,14 @@ fn claude_args(found: Option<&str>, resume: bool, name: &str, model: Option<&str
     args
 }
 
+/// Whether to start with `--resume`: the conversation was found by id, or
+/// the session ran before (`marked`) and some conversation is left in its
+/// folder that `--resume <name>` may still match. With none left, Claude
+/// Code would open an empty picker and wait there: create it anew.
+fn should_resume(found: bool, marked: bool, any_left: bool) -> bool {
+    found || (marked && any_left)
+}
+
 fn marker(dir: &Path, name: &str) -> PathBuf {
     let key: String = format!("{}#{}", dir.display(), name)
         .chars()
@@ -117,7 +125,12 @@ pub fn run(dir: &Path, name: &str, model: Option<&str>) -> Result<()> {
         // several conversations look alike. The bare name is only the
         // fallback when no transcript is found.
         let found = transcripts::find_session(&cwd, name, &failed);
-        let resume = found.is_some() || marker.exists();
+        let any_left = transcripts::has_conversations(&transcripts::project_dir(&cwd));
+        let resume = should_resume(found.is_some(), marker.exists(), any_left);
+        if !resume && marker.exists() {
+            println!("[ccfarm] '{}': its conversation is gone (purged); starting a new one.", name);
+            let _ = std::fs::remove_file(&marker);
+        }
         // A fork is asked for once: the copy carries the session's name, so
         // later starts resume it like any other.
         let flag = fork_flag(dir, name);
@@ -236,6 +249,19 @@ mod tests {
     fn without_an_id_there_is_no_fork() {
         assert_eq!(claude_args(None, true, "laudanza", None, true), vec!["--resume", "laudanza"]);
         assert_eq!(claude_args(None, false, "laudanza", None, true), vec!["-n", "laudanza"]);
+    }
+
+    #[test]
+    fn a_name_is_resumed_only_if_some_conversation_is_left_to_resume() {
+        // Found by id: resumed.
+        assert!(should_resume(true, false, true));
+        // Ran before, and conversations remain (maybe one without a title).
+        assert!(should_resume(false, true, true));
+        // Ran before, but its transcripts are gone (Claude Code purges old
+        // ones): `--resume <name>` would sit in an empty picker forever.
+        assert!(!should_resume(false, true, false));
+        // Never ran: created.
+        assert!(!should_resume(false, false, true));
     }
 
     #[test]
