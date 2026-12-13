@@ -132,8 +132,15 @@ pub fn truncate(text: &str, max: usize) -> String {
 /// one from then on whose prompt contains it. A message sent from outside
 /// may arrive wrapped (a header before it), hence "contains".
 pub fn answer_to<'a>(all: &'a [Exchange], prompt: &str, since: u64) -> Option<&'a Exchange> {
-    let needle = prompt.trim();
-    all.iter().find(|e| e.at.map_or(false, |t| t >= since) && e.prompt.contains(needle))
+    // Typed into a terminal, line breaks may arrive as spaces: compare
+    // the words only.
+    let needle = words(prompt);
+    all.iter().find(|e| e.at.map_or(false, |t| t >= since) && words(&e.prompt).contains(&needle))
+}
+
+/// `s` with every run of whitespace made one space, trimmed.
+fn words(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
@@ -227,5 +234,13 @@ mod tests {
         assert_eq!(answer_to(&all, "hola", 150).unwrap().at, Some(200));
         assert_eq!(answer_to(&all, " hola\n", 250).unwrap().at, Some(300));
         assert!(answer_to(&all, "adiós", 0).is_none());
+    }
+
+    #[test]
+    fn a_message_whose_line_breaks_were_typed_as_spaces_is_still_found() {
+        let typed = Exchange { prompt: "<pasted_content>\nPor favor: 1. Mira.  2. Arregla.\n</pasted_content>".into(), at: Some(100), ..Default::default() };
+        let all = vec![typed];
+        assert!(answer_to(&all, "Por favor:\n1. Mira.\n\n2. Arregla.", 0).is_some());
+        assert!(answer_to(&all, "Por favor:\n1. Mira.\n3. Otra.", 0).is_none());
     }
 }

@@ -313,6 +313,22 @@ impl<F: Farm> Server<F> {
         }
     }
 
+    /// Marks done the tasks to `session` already answered, though nobody
+    /// asked for them with get_task: otherwise they would count as queued
+    /// until they expire.
+    fn settle(&mut self, session: &str) {
+        let open: Vec<Task> = self.tasks.iter().filter(|t| t.session == session && !t.done).cloned().collect();
+        let answered: Vec<String> = open.iter().filter(|t| matches!(self.check(t), Ok(Some(_)))).map(|t| t.id.clone()).collect();
+        if answered.is_empty() {
+            return;
+        }
+        self.change_tasks(|tasks| {
+            for t in tasks.iter_mut().filter(|t| answered.contains(&t.id)) {
+                t.done = true;
+            }
+        });
+    }
+
     /// Room for one more message to `session` this minute: the messages
     /// sent are the tasks, so every server counts the same ones.
     fn rate_ok(&self, session: &str) -> bool {
@@ -345,6 +361,7 @@ impl<F: Farm> Server<F> {
             State::Busy(_) if !queue => return error_result(format!("'{}' is {}; send it with queue_if_busy to queue it", name, state.word())),
             _ => {}
         }
+        self.settle(&name);
         let pending = self.tasks.iter().filter(|t| t.session == name && !t.done).count();
         if pending > 0 && !queue {
             return error_result(format!("'{}' has a message of ours still running; ask for it with get_task, or use queue_if_busy", name));
@@ -387,6 +404,7 @@ impl<F: Farm> Server<F> {
         self.audit("get_session", &name, "");
         let state = self.state_of(&name);
         self.reload();
+        self.settle(&name);
         let mut out = format!("{}: {}", name, state.word());
         for t in self.tasks.iter().filter(|t| t.session == name && !t.done) {
             out.push_str(&format!("\npending task {}: \"{}\"", t.id, first_line(&t.text, 80)));
@@ -769,6 +787,28 @@ mod tests {
         let (err, _) = call(&mut s, "send_message", json!({"name":"Beta","text":"x","queue_if_busy":true,"wait_seconds":0}));
         assert!(!err);
         assert_eq!(s.farm.sent.len(), 1);
+    }
+
+    #[test]
+    fn answered_tasks_nobody_asked_for_again_do_not_fill_the_queue() {
+        let mut f = Fake::new();
+        f.states.insert("Beta".into(), "idle".into());
+        f.answer = Some(("Beta".into(), answered("uno", "Hecho uno.", 1001, true), 1100));
+        let mut s = server(f);
+        s.cfg.max_sends_per_minute = 10;
+        for t in ["uno", "dos", "tres"] {
+            let (err, text) = call(&mut s, "send_message", json!({"name":"Beta","text":t,"queue_if_busy":true,"wait_seconds":0}));
+            assert!(!err && text.starts_with("status: running"), "{}", text);
+        }
+        let (err, text) = call(&mut s, "send_message", json!({"name":"Beta","text":"cuatro","queue_if_busy":true,"wait_seconds":0}));
+        assert!(err && text.contains("3 messages queued"), "{}", text);
+        // "uno" is answered later; nobody asks for it with get_task.
+        s.farm.clock.set(1200);
+        let (err, text) = call(&mut s, "send_message", json!({"name":"Beta","text":"cuatro","queue_if_busy":true,"wait_seconds":0}));
+        assert!(!err, "{}", text);
+        let (_, text) = call(&mut s, "get_session", json!({"name":"Beta"}));
+        assert!(!text.contains("\"uno\""), "{}", text);
+        assert!(text.contains("\"dos\""), "{}", text);
     }
 
     #[test]
