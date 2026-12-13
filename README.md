@@ -31,6 +31,8 @@ cargo resolve freely.
 | `ccfarm doctor` | Full diagnostics |
 | `ccfarm agent-install` | Adopts a persistent ssh-agent, installing one only if needed |
 | `ccfarm agent-uninstall` | Undoes `agent-install` |
+| `ccfarm autostart-install` | Starts the farm (`ccfarm up`) on every login to the desktop, so it comes back after a reboot |
+| `ccfarm autostart-uninstall` | Undoes `autostart-install` |
 
 Only `up` accepts `-f`; every other command uses the default file.
 

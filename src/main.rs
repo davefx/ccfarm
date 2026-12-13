@@ -6,6 +6,7 @@
 //! tmux window.
 
 mod agent;
+mod autostart;
 mod config;
 mod farm;
 mod keepalive;
@@ -140,6 +141,10 @@ enum Cmd {
     AgentInstall,
     /// Undo agent-install (only ever touches what ccfarm itself wrote)
     AgentUninstall,
+    /// Start the farm (ccfarm up) on every login to the desktop
+    AutostartInstall,
+    /// Undo autostart-install (only ever removes ccfarm's own entry)
+    AutostartUninstall,
     /// (internal) View of one window, used by the tabs
     #[command(hide = true)]
     View { window: String },
@@ -342,6 +347,8 @@ fn execute(cmd: Cmd) -> Result<()> {
         Cmd::Doctor => doctor(),
         Cmd::AgentInstall => agent::install(),
         Cmd::AgentUninstall => agent::uninstall(),
+        Cmd::AutostartInstall => autostart::install(),
+        Cmd::AutostartUninstall => autostart::uninstall(),
         Cmd::View { window } => view(&window),
         Cmd::Keepalive { dir, name, model, chrome, no_chrome } => {
             let chrome = if chrome { Some(true) } else if no_chrome { Some(false) } else { None };
