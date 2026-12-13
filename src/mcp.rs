@@ -10,7 +10,7 @@ use crate::reply::{self, Exchange};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// What the server needs from the farm; the tests use a fake one.
 pub trait Farm {
@@ -26,6 +26,9 @@ pub trait Farm {
 const MAX_WAIT: u64 = 50;
 const POLL: u64 = 3;
 const TASK_TTL: u64 = 24 * 3600;
+/// The audit log is compressed in batches of this size: line by line,
+/// gzip would make it bigger, not smaller.
+const AUDIT_BATCH: u64 = 64 * 1024;
 /// Transcript stamps come from the session's host: allow for its clock.
 const CLOCK_SLACK: u64 = 30;
 
@@ -78,6 +81,8 @@ pub struct Server<F: Farm> {
     tasks: Vec<Task>,
     tasks_file: Option<PathBuf>,
     audit_file: Option<PathBuf>,
+    /// Size past which the audit log goes compressed into its .gz.
+    audit_batch: u64,
     who: String,
 }
 
@@ -146,7 +151,7 @@ fn tools() -> Value {
 
 impl<F: Farm> Server<F> {
     pub fn new(farm: F, cfg: McpCfg, sessions: Vec<String>) -> Self {
-        Server { farm, cfg, sessions, tasks: Vec::new(), tasks_file: None, audit_file: None, who: "-".into() }
+        Server { farm, cfg, sessions, tasks: Vec::new(), tasks_file: None, audit_file: None, audit_batch: AUDIT_BATCH, who: "-".into() }
     }
 
     /// Keeps tasks in `tasks` (loading those there, if young enough) and the
@@ -201,11 +206,22 @@ impl<F: Farm> Server<F> {
     fn audit(&self, tool: &str, session: &str, text: &str) {
         let Some(f) = &self.audit_file else { return };
         let when = chrono_like(self.farm.now());
-        let text: String = text.chars().take(200).collect::<String>().replace(['\n', '\t'], " ");
+        // The whole message, on one line: escaped so it can be read back.
+        let text = text.replace('\\', "\\\\").replace('\n', "\\n").replace('\t', "\\t").replace('\r', "\\r");
         let line = format!("{}\t{}\t{}\t{}\t{}\n", when, self.who, tool, session, text);
+        use fs2::FileExt;
+        // Under a lock: servers running at once never lose a line.
+        let Ok(lock) = std::fs::OpenOptions::new().create(true).write(true).open(f.with_extension("lock")) else { return };
+        if lock.lock_exclusive().is_err() {
+            return;
+        }
         if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(f) {
             let _ = file.write_all(line.as_bytes());
         }
+        if std::fs::metadata(f).map_or(false, |m| m.len() > self.audit_batch) {
+            compress_into_gz(f);
+        }
+        drop(lock);
     }
 
     /// The exposed session called `name` (case does not matter), by its
@@ -584,6 +600,24 @@ pub fn who_from_ssh(cmd: Option<&str>) -> Result<String, String> {
     Ok(email.to_string())
 }
 
+/// Appends `f`'s lines, compressed, to `f`.gz (zcat and zgrep read its
+/// members as one) and empties `f`; on any failure `f` is left as it was.
+fn compress_into_gz(f: &Path) {
+    let Ok(plain) = std::fs::read(f) else { return };
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    let Ok(bytes) = gz.write_all(&plain).and_then(|_| gz.finish()) else { return };
+    let mut name = f.as_os_str().to_owned();
+    name.push(".gz");
+    let ok = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(PathBuf::from(name))
+        .and_then(|mut out| out.write_all(&bytes).and_then(|_| out.sync_all()));
+    if ok.is_ok() {
+        let _ = std::fs::write(f, "");
+    }
+}
+
 /// `ccfarm mcp`: serves on stdin/stdout.
 pub fn run(who: Option<&str>) -> anyhow::Result<()> {
     let cfg = crate::config::Config::load(None)?;
@@ -855,8 +889,23 @@ mod tests {
         let (tasks, audit) = (dir.join("tasks.json"), dir.join("audit.log"));
         let mut s = server(Fake::new()).persist(tasks.clone(), audit.clone(), "someone");
         call(&mut s, "send_message", json!({"name":"alpha","text":"línea uno\nlínea dos","wait_seconds":0}));
-        let log = std::fs::read_to_string(&audit).unwrap();
-        assert_eq!(log, "1970-01-01T00:16:40Z\tsomeone\tsend_message\talpha\tlínea uno línea dos\n");
+        // The whole message on one line, line breaks, tabs and backslashes escaped.
+        let first = "1970-01-01T00:16:40Z\tsomeone\tsend_message\talpha\tlínea uno\\nlínea dos\n";
+        assert_eq!(std::fs::read_to_string(&audit).unwrap(), first);
+        // Past the batch size, the lines go compressed to the .gz, one
+        // gzip member per batch, and the plain log starts again.
+        s.audit_batch = 200;
+        let long = format!("{}\tfin \\ ya", "x".repeat(300));
+        call(&mut s, "send_message", json!({"name":"Beta","text":long,"queue_if_busy":true,"wait_seconds":0}));
+        let second = format!("1970-01-01T00:16:40Z\tsomeone\tsend_message\tBeta\t{}\\tfin \\\\ ya\n", "x".repeat(300));
+        assert_eq!(std::fs::read_to_string(&audit).unwrap(), "");
+        call(&mut s, "list_sessions", json!({}));
+        let third = "1970-01-01T00:16:40Z\tsomeone\tlist_sessions\t-\t\n";
+        assert_eq!(std::fs::read_to_string(&audit).unwrap(), third);
+        let bytes = std::fs::read(dir.join("audit.log.gz")).unwrap();
+        let mut old = String::new();
+        std::io::Read::read_to_string(&mut flate2::read::MultiGzDecoder::new(&bytes[..]), &mut old).unwrap();
+        assert_eq!(old, format!("{}{}", first, second));
         // A new server finds the task; one older than a day is dropped.
         let mut f = Fake::new();
         f.answer = Some(("alpha".into(), answered("línea uno\nlínea dos", "ok", 1001, true), 0));

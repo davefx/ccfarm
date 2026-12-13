@@ -395,8 +395,10 @@ Answering permission prompts is deliberately not possible.
 
 Tasks are kept in `~/.local/state/ccfarm/tasks.json` for a day, so they
 survive the server being started again; every call is logged in
-`~/.local/state/ccfarm/mcp-audit.log` (time, account, tool, session, first
-200 characters of the message).
+`~/.local/state/ccfarm/mcp-audit.log` (time, account, tool, session and the
+whole message, line breaks and tabs escaped as `\n` and `\t`). Past 64 KiB
+its lines go compressed to `mcp-audit.log.gz`: read everything with
+`zcat mcp-audit.log.gz; cat mcp-audit.log`.
 
 ```toml
 [mcp]
