@@ -275,7 +275,7 @@ fn is_message(line: &str) -> bool {
 /// What happened before that does not matter to `activity`: tasks of an
 /// earlier `claude` died with it. Read backwards from the end, since a
 /// long conversation's transcript runs to hundreds of MB.
-fn lines_since(file: &Path, since: SystemTime) -> Option<Vec<String>> {
+pub(crate) fn lines_since(file: &Path, since: SystemTime) -> Option<Vec<String>> {
     use std::io::{Read, Seek, SeekFrom};
     const BLOCK: u64 = 1 << 20;
     let mut f = std::fs::File::open(file).ok()?;

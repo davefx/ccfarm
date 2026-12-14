@@ -202,6 +202,9 @@ enum Cmd {
         name: String,
         #[arg(long, default_value_t = 5)]
         last: usize,
+        /// All the exchanges from this time on (seconds since the epoch), instead of the last ones
+        #[arg(long)]
+        since: Option<u64>,
     },
     /// (internal) Cuts the turn a session is running, as Escape does
     #[command(hide = true)]
@@ -333,12 +336,21 @@ fn execute(cmd: Cmd) -> Result<()> {
                 Err(e) => anyhow::bail!(e),
             }
         }
-        Cmd::Reply { name, last } => {
-            let local = elsewhere(std::slice::from_ref(&name), "reply", &["--last", &last.to_string()])?;
+        Cmd::Reply { name, last, since } => {
+            let args: Vec<String> = match since {
+                Some(t) => vec!["--since".into(), t.to_string()],
+                None => vec!["--last".into(), last.to_string()],
+            };
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let local = elsewhere(std::slice::from_ref(&name), "reply", &args)?;
             if local.is_empty() {
                 return Ok(());
             }
-            println!("{}", serde_json::to_string(&suspend::exchanges(&name, last)?)?);
+            let all = match since {
+                Some(t) => suspend::exchanges_since(&name, t)?,
+                None => suspend::exchanges(&name, last)?,
+            };
+            println!("{}", serde_json::to_string(&all)?);
             Ok(())
         }
         Cmd::Interrupt { name } => {

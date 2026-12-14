@@ -19,6 +19,8 @@ pub trait Farm {
     fn rows(&mut self, only: Option<&str>) -> Vec<(Option<String>, Result<Vec<Row>, String>)>;
     fn send(&mut self, name: &str, text: &str) -> Result<String, String>;
     fn exchanges(&mut self, name: &str, last: usize) -> Result<Vec<Exchange>, String>;
+    /// Every exchange of the session from `since` on (seconds since the epoch).
+    fn exchanges_since(&mut self, name: &str, since: u64) -> Result<Vec<Exchange>, String>;
     fn interrupt(&mut self, name: &str) -> Result<String, String>;
     fn now(&self) -> u64;
     fn sleep(&mut self, secs: u64);
@@ -274,7 +276,9 @@ impl<F: Farm> Server<F> {
 
     /// Looks for the task's answer: Some(reply text) once its turn is over.
     fn check(&mut self, t: &Task) -> Result<Option<String>, String> {
-        let all = self.farm.exchanges(&t.session, 10)?;
+        // All of them since the send, not the latest few: a busy session
+        // may have answered many others since.
+        let all = self.farm.exchanges_since(&t.session, t.since.saturating_sub(CLOCK_SLACK))?;
         let Some(ex) = reply::answer_to(&all, &t.text, t.since.saturating_sub(CLOCK_SLACK)).cloned() else {
             return Ok(None);
         };
@@ -581,6 +585,10 @@ impl Farm for RealFarm {
         let out = run_self(&["reply", name, "--last", &last.to_string()])?;
         serde_json::from_str(&out).map_err(|e| format!("bad reply from ccfarm: {}", e))
     }
+    fn exchanges_since(&mut self, name: &str, since: u64) -> Result<Vec<Exchange>, String> {
+        let out = run_self(&["reply", name, "--since", &since.to_string()])?;
+        serde_json::from_str(&out).map_err(|e| format!("bad reply from ccfarm: {}", e))
+    }
     fn interrupt(&mut self, name: &str) -> Result<String, String> {
         run_self(&["interrupt", name])
     }
@@ -661,6 +669,8 @@ mod tests {
         asked_rows: Vec<Option<String>>,
         /// How many times a transcript was read.
         reads: usize,
+        /// Further exchanges of each session, oldest first.
+        history: Vec<(String, Exchange)>,
     }
 
     impl Fake {
@@ -668,7 +678,7 @@ mod tests {
             let mut states = HashMap::new();
             states.insert("alpha".to_string(), "idle".to_string());
             states.insert("Beta".to_string(), "busy: working".to_string());
-            Fake { clock: Cell::new(1000), states, sent: Vec::new(), answer: None, host_down: false, interrupted: Vec::new(), asked_rows: Vec::new(), reads: 0 }
+            Fake { clock: Cell::new(1000), states, sent: Vec::new(), answer: None, host_down: false, interrupted: Vec::new(), asked_rows: Vec::new(), reads: 0, history: Vec::new() }
         }
     }
 
@@ -691,12 +701,18 @@ mod tests {
             self.sent.push((name.into(), text.into()));
             Ok(String::new())
         }
-        fn exchanges(&mut self, name: &str, _last: usize) -> Result<Vec<Exchange>, String> {
+        fn exchanges(&mut self, name: &str, last: usize) -> Result<Vec<Exchange>, String> {
+            let all = self.exchanges_since(name, 0)?;
+            Ok(all[all.len().saturating_sub(last)..].to_vec())
+        }
+        fn exchanges_since(&mut self, name: &str, since: u64) -> Result<Vec<Exchange>, String> {
             self.reads += 1;
-            Ok(match &self.answer {
+            let mut all: Vec<Exchange> = match &self.answer {
                 Some((n, e, at)) if n == name && self.clock.get() >= *at => vec![e.clone()],
                 _ => Vec::new(),
-            })
+            };
+            all.extend(self.history.iter().filter(|(n, _)| n == name).map(|(_, e)| e.clone()));
+            Ok(all.into_iter().filter(|e| e.at.map_or(true, |t| t >= since)).collect())
         }
         fn interrupt(&mut self, name: &str) -> Result<String, String> {
             self.interrupted.push(name.into());
@@ -793,6 +809,21 @@ mod tests {
         assert_eq!(s.farm.now(), start, "it slept");
         assert_eq!(s.farm.reads, 0, "it read the transcript");
         // The reply is there for get_task.
+        let (_, text) = call(&mut s, "get_task", json!({"task_id":"t1000-1"}));
+        assert!(text.starts_with("status: done\nHecho."), "{}", text);
+    }
+
+    #[test]
+    fn a_reply_followed_by_many_other_exchanges_is_still_found() {
+        let mut f = Fake::new();
+        f.answer = Some(("alpha".into(), answered("hola", "Hecho.", 1001, true), 1000));
+        for i in 0..30 {
+            f.history.push(("alpha".into(), answered(&format!("otra {}", i), "ok", 1100 + i, true)));
+        }
+        let mut s = server(f);
+        let (_, text) = call(&mut s, "send_message", json!({"name":"alpha","text":"hola"}));
+        assert!(text.starts_with("status: running\ntask_id: t1000-1\n"), "{}", text);
+        s.farm.clock.set(5000);
         let (_, text) = call(&mut s, "get_task", json!({"task_id":"t1000-1"}));
         assert!(text.starts_with("status: done\nHecho."), "{}", text);
     }

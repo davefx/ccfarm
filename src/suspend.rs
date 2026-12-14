@@ -574,6 +574,22 @@ pub fn exchanges(name: &str, last: usize) -> Result<Vec<crate::reply::Exchange>>
     Ok(all[all.len().saturating_sub(last)..].to_vec())
 }
 
+/// Every exchange of a session of this host from `since` (seconds since
+/// the epoch) on, from its current transcript: read back only that far.
+pub fn exchanges_since(name: &str, since: u64) -> Result<Vec<crate::reply::Exchange>> {
+    let cfg = Config::load(None)?;
+    let w = config::sanitize_window(name);
+    let s = cfg
+        .resolve()
+        .into_iter()
+        .find(|s| s.name == name || s.window == w)
+        .ok_or_else(|| anyhow::anyhow!("no session called '{}' on this host", name))?;
+    let Some((id, _)) = transcripts::latest(&s.dir, &s.name, &[]) else { return Ok(Vec::new()) };
+    let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(since);
+    let lines = transcripts::lines_since(&transcripts::transcript_path(&s.dir, &id), when).unwrap_or_default();
+    Ok(crate::reply::exchanges(lines).into_iter().filter(|e| e.at.map_or(false, |t| t >= since)).collect())
+}
+
 /// Cuts the turn a session of this host is running, as Escape does.
 pub fn interrupt(name: &str) -> Result<()> {
     let farm = farm()?;
