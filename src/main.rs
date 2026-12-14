@@ -74,6 +74,9 @@ enum Cmd {
         /// (internal) This host's rows only, for the host that asks
         #[arg(long, hide = true)]
         rows: bool,
+        /// (internal) With --rows: only this session's row
+        #[arg(long, hide = true)]
+        only: Option<String>,
     },
     /// Copy the sessions file and the placement to the other hosts
     Sync,
@@ -260,7 +263,7 @@ fn execute(cmd: Cmd) -> Result<()> {
     match cmd {
         Cmd::Up { file, all, no_tabs } => up(file.as_deref(), all, !no_tabs),
         Cmd::Attach { name } => attach(name.as_deref()),
-        Cmd::List { rows } => suspend::list(rows),
+        Cmd::List { rows, only } => suspend::list(rows, only.as_deref()),
         Cmd::Sync => farm::sync(&Config::load(None)?),
         Cmd::Move { mut args, force } => {
             let host = args.pop().unwrap_or_default();
@@ -702,7 +705,7 @@ fn doctor() -> Result<()> {
         Err(e) => println!("{} {}", ko, e),
     }
     println!("== Running");
-    suspend::list(false)?;
+    suspend::list(false, None)?;
     Ok(())
 }
 

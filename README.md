@@ -383,7 +383,7 @@ Its tools:
 |---|---|
 | `list_sessions` | Every session, its state (idle, busy, waiting for an answer on its screen, suspended, stopped) and host |
 | `get_session` | One session's state, the message of ours still running there, and its last exchanges |
-| `send_message` | Sends a message and waits up to `wait_seconds` (20 by default, 50 at most) for the reply; if it takes longer, returns a `task_id` |
+| `send_message` | Sends a message and returns at once with a `task_id`, so the next call (to another session, say) does not wait; with `wait_seconds` (50 at most) it waits that long for the reply first |
 | `get_task` | The reply to that message, waiting up to `wait_seconds` for it |
 | `get_transcript` | The last exchanges of a session, as plain text |
 | `interrupt_session` | Stops the turn a session is running, as pressing Escape |
@@ -406,7 +406,7 @@ its lines go compressed to `mcp-audit.log.gz`: read everything with
 [mcp]
 expose = ["api", "web"]      # sessions it may reach; empty or absent: all
 max_response_chars = 4000    # longer replies are cut
-default_wait_seconds = 20
+default_wait_seconds = 0     # send_message waits this long for the reply by default
 max_text_chars = 8000
 max_sends_per_minute = 6     # per session
 

@@ -78,7 +78,7 @@ impl Default for McpCfg {
         McpCfg {
             expose: Vec::new(),
             max_response_chars: 4000,
-            default_wait_seconds: 20,
+            default_wait_seconds: 0,
             max_text_chars: 8000,
             max_sends_per_minute: 6,
         }
@@ -394,7 +394,7 @@ chrome = false
         )
         .unwrap();
         assert_eq!(c.mcp.max_response_chars, 100);
-        assert_eq!(c.mcp.default_wait_seconds, 20);
+        assert_eq!(c.mcp.default_wait_seconds, 0);
         assert_eq!(c.mcp.max_text_chars, 8000);
         assert_eq!(c.mcp_sessions(), vec!["a".to_string()]);
         let all: Config = toml::from_str("[[session]]\npath = \"/tmp\"\nname = \"x\"\n").unwrap();

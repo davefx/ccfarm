@@ -15,7 +15,8 @@ use std::path::{Path, PathBuf};
 /// What the server needs from the farm; the tests use a fake one.
 pub trait Farm {
     /// The rows of every host: (host, rows or why it could not be reached).
-    fn rows(&mut self) -> Vec<(Option<String>, Result<Vec<Row>, String>)>;
+    /// The rows of every host, or only those of the session `only`.
+    fn rows(&mut self, only: Option<&str>) -> Vec<(Option<String>, Result<Vec<Row>, String>)>;
     fn send(&mut self, name: &str, text: &str) -> Result<String, String>;
     fn exchanges(&mut self, name: &str, last: usize) -> Result<Vec<Exchange>, String>;
     fn interrupt(&mut self, name: &str) -> Result<String, String>;
@@ -128,7 +129,7 @@ fn tools() -> Value {
           "inputSchema": { "type": "object", "properties": {} } },
         { "name": "get_session", "description": "State of one session, its pending task and its last exchanges.",
           "inputSchema": { "type": "object", "properties": { "name": name }, "required": ["name"] } },
-        { "name": "send_message", "description": "Send a message to a session, as if typed in it. Waits up to wait_seconds for the reply; if it takes longer, returns a task_id for get_task.",
+        { "name": "send_message", "description": "Send a message to a session, as if typed in it. Returns at once with a task_id: ask for the reply later with get_task, and meanwhile send to other sessions. With wait_seconds it waits up to that long for the reply first.",
           "inputSchema": { "type": "object", "properties": {
               "name": name,
               "text": { "type": "string" },
@@ -235,11 +236,11 @@ impl<F: Farm> Server<F> {
     }
 
     /// The state of every exposed session, and the host it lives on.
-    fn states(&mut self) -> Vec<(String, State, Option<String>, u64)> {
+    fn states(&mut self, only: Option<&str>) -> Vec<(String, State, Option<String>, u64)> {
         let mut out = Vec::new();
         let mut seen = Vec::new();
         let mut down: Vec<(Option<String>, String)> = Vec::new();
-        for (host, rows) in self.farm.rows() {
+        for (host, rows) in self.farm.rows(only) {
             match rows {
                 Ok(rows) => {
                     for r in rows {
@@ -252,7 +253,7 @@ impl<F: Farm> Server<F> {
                 Err(e) => down.push((host, e)),
             }
         }
-        for s in &self.sessions {
+        for s in self.sessions.iter().filter(|s| only.map_or(true, |o| o == s.as_str())) {
             if !seen.contains(s) {
                 // Not running anywhere that answered: stopped, unless a
                 // host could not be asked; then it may be there.
@@ -267,7 +268,8 @@ impl<F: Farm> Server<F> {
     }
 
     fn state_of(&mut self, name: &str) -> State {
-        self.states().into_iter().find(|(n, ..)| n == name).map(|(_, s, ..)| s).unwrap_or(State::Stopped)
+        // Only that one: reading every session of the farm takes seconds.
+        self.states(Some(name)).into_iter().find(|(n, ..)| n == name).map(|(_, s, ..)| s).unwrap_or(State::Stopped)
     }
 
     /// Looks for the task's answer: Some(reply text) once its turn is over.
@@ -396,16 +398,21 @@ impl<F: Farm> Server<F> {
             // Unique among the tasks of that second, whichever server made them.
             let n = (1..).find(|n| !tasks.iter().any(|t| t.id == format!("t{}-{}", since, n))).unwrap();
             let id = format!("t{}-{}", since, n);
-            tasks.push(Task { id: id.clone(), session: name, text, since, done: false });
+            tasks.push(Task { id: id.clone(), session: name.clone(), text, since, done: false });
             id
         });
+        if wait == 0 {
+            // Just sent: nothing to look for yet, and the caller may have
+            // more to send meanwhile.
+            return text_result(format!("status: running\ntask_id: {}\nsession: {}\nAsk for the reply with get_task.", id, name));
+        }
         self.await_task(&id, wait)
     }
 
     fn list_sessions(&mut self) -> Value {
         self.audit("list_sessions", "-", "");
         let lines: Vec<String> = self
-            .states()
+            .states(None)
             .into_iter()
             .map(|(n, s, host, idle)| describe(&n, &s, host, idle))
             .collect();
@@ -490,7 +497,7 @@ impl<F: Farm> Server<F> {
                     "protocolVersion": version,
                     "capabilities": { "tools": {} },
                     "serverInfo": { "name": "ccfarm", "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": "Talk to the user's Claude Code sessions. Replies may take minutes: when send_message says running, ask again with get_task."
+                    "instructions": "Talk to the user's Claude Code sessions. send_message returns at once with a task_id; replies may take minutes: ask for them with get_task. Several sessions can work at once."
                 })
             }
             "ping" => json!({}),
@@ -564,8 +571,8 @@ fn run_self(args: &[&str]) -> Result<String, String> {
 }
 
 impl Farm for RealFarm {
-    fn rows(&mut self) -> Vec<(Option<String>, Result<Vec<Row>, String>)> {
-        crate::suspend::farm_rows(&self.cfg)
+    fn rows(&mut self, only: Option<&str>) -> Vec<(Option<String>, Result<Vec<Row>, String>)> {
+        crate::suspend::farm_rows(&self.cfg, only)
     }
     fn send(&mut self, name: &str, text: &str) -> Result<String, String> {
         run_self(&["send", name, text, "--as-user"])
@@ -650,6 +657,10 @@ mod tests {
         answer: Option<(String, Exchange, u64)>,
         host_down: bool,
         interrupted: Vec<String>,
+        /// What each rows() call asked for: one session, or all (None).
+        asked_rows: Vec<Option<String>>,
+        /// How many times a transcript was read.
+        reads: usize,
     }
 
     impl Fake {
@@ -657,13 +668,19 @@ mod tests {
             let mut states = HashMap::new();
             states.insert("alpha".to_string(), "idle".to_string());
             states.insert("Beta".to_string(), "busy: working".to_string());
-            Fake { clock: Cell::new(1000), states, sent: Vec::new(), answer: None, host_down: false, interrupted: Vec::new() }
+            Fake { clock: Cell::new(1000), states, sent: Vec::new(), answer: None, host_down: false, interrupted: Vec::new(), asked_rows: Vec::new(), reads: 0 }
         }
     }
 
     impl Farm for Fake {
-        fn rows(&mut self) -> Vec<(Option<String>, Result<Vec<Row>, String>)> {
-            let rows = self.states.iter().map(|(n, s)| Row { name: n.clone(), kib: 1, idle_secs: 120, state: s.clone() }).collect();
+        fn rows(&mut self, only: Option<&str>) -> Vec<(Option<String>, Result<Vec<Row>, String>)> {
+            self.asked_rows.push(only.map(String::from));
+            let rows = self
+                .states
+                .iter()
+                .filter(|(n, _)| only.map_or(true, |o| o == n.as_str()))
+                .map(|(n, s)| Row { name: n.clone(), kib: 1, idle_secs: 120, state: s.clone() })
+                .collect();
             let mut v = vec![(Some("h1".to_string()), Ok(rows))];
             if self.host_down {
                 v.push((Some("h2".to_string()), Err("timeout".to_string())));
@@ -675,6 +692,7 @@ mod tests {
             Ok(String::new())
         }
         fn exchanges(&mut self, name: &str, _last: usize) -> Result<Vec<Exchange>, String> {
+            self.reads += 1;
             Ok(match &self.answer {
                 Some((n, e, at)) if n == name && self.clock.get() >= *at => vec![e.clone()],
                 _ => Vec::new(),
@@ -761,6 +779,35 @@ mod tests {
         assert!(!err, "{}", text);
         assert_eq!(text, "status: done\nHecho.\n[tools used: Edit ×2]");
         assert_eq!(s.farm.sent, vec![("alpha".to_string(), "hola".to_string())]);
+    }
+
+    #[test]
+    fn by_default_a_send_answers_at_once_with_its_task_and_waits_for_nothing() {
+        let mut f = Fake::new();
+        f.answer = Some(("alpha".into(), answered("hola", "Hecho.", 1001, true), 1000));
+        let mut s = server(f);
+        let start = s.farm.now();
+        let (err, text) = call(&mut s, "send_message", json!({"name":"alpha","text":"hola"}));
+        assert!(!err, "{}", text);
+        assert!(text.starts_with("status: running\ntask_id: t1000-1\n"), "{}", text);
+        assert_eq!(s.farm.now(), start, "it slept");
+        assert_eq!(s.farm.reads, 0, "it read the transcript");
+        // The reply is there for get_task.
+        let (_, text) = call(&mut s, "get_task", json!({"task_id":"t1000-1"}));
+        assert!(text.starts_with("status: done\nHecho."), "{}", text);
+    }
+
+    #[test]
+    fn one_session_is_asked_about_alone_and_the_list_asks_for_all() {
+        let mut s = server(Fake::new());
+        call(&mut s, "get_session", json!({"name":"alpha"}));
+        call(&mut s, "send_message", json!({"name":"Beta","text":"x","queue_if_busy":true}));
+        assert!(!s.farm.asked_rows.is_empty());
+        assert!(s.farm.asked_rows.iter().all(|o| o.is_some()), "{:?}", s.farm.asked_rows);
+        s.farm.asked_rows.clear();
+        let (_, text) = call(&mut s, "list_sessions", json!({}));
+        assert_eq!(s.farm.asked_rows, vec![None]);
+        assert!(text.contains("gamma: stopped"), "{}", text);
     }
 
     #[test]
@@ -864,7 +911,7 @@ mod tests {
         f.answer = Some(("alpha".into(), answered("hola", &"y".repeat(50), 1001, true), 1000));
         let mut s = server(f);
         s.cfg.max_response_chars = 10;
-        let (_, text) = call(&mut s, "send_message", json!({"name":"alpha","text":"hola"}));
+        let (_, text) = call(&mut s, "send_message", json!({"name":"alpha","text":"hola","wait_seconds":5}));
         assert!(text.contains("yyyyyyyyyy\n[… 40 more characters]"), "{}", text);
     }
 

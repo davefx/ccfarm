@@ -28,7 +28,11 @@ fn is_suspended(p: &Pane) -> bool {
 /// turn left unanswered), which also covers work that leaves no trace on
 /// screen.
 fn busy_reason(s: &Session, p: &Pane) -> Option<String> {
-    let a = activity_of(s, p);
+    busy_reason_with(p, activity_of(s, p).as_ref())
+}
+
+/// `busy_reason`, with the session's activity already read.
+fn busy_reason_with(p: &Pane, a: Option<&transcripts::Activity>) -> Option<String> {
     let live = shells_matter(a.as_ref().and_then(|a| a.last_message), std::time::SystemTime::now());
     if let Some(text) = tmux::capture_pane(&p.window_id, 0) {
         // A permission prompt, a question or the folder trust dialog waits
@@ -450,7 +454,12 @@ fn pick<'a>(farm: &'a [(Session, Pane)], name: &str) -> Result<&'a (Session, Pan
 /// modification time: resuming a conversation writes to it too, so after a
 /// reboot every session would look freshly used.
 fn idle_secs(s: &Session, p: &Pane) -> u64 {
-    let message = activity_of(s, p)
+    idle_secs_with(s, p, activity_of(s, p).as_ref())
+}
+
+/// `idle_secs`, with the session's activity already read.
+fn idle_secs_with(s: &Session, p: &Pane, a: Option<&transcripts::Activity>) -> u64 {
+    let message = a
         .and_then(|a| a.last_message)
         .or_else(|| transcripts::latest(&s.dir, &s.name, &[]).map(|(_, t)| t));
     // A suspended window shows the waiting screen: its start and its tabs
@@ -478,46 +487,75 @@ fn ago(secs: u64) -> String {
 }
 
 /// This host's rows of `ccfarm list`.
-fn rows_of(cfg: &Config) -> Vec<crate::farm::Row> {
+/// Whether `s` is the session asked for (by name or window), or all are.
+fn wanted(s: &Session, only: Option<&str>) -> bool {
+    only.map_or(true, |o| s.name == o || s.window == o)
+}
+
+/// This host's rows of `ccfarm list`, or only the row of `only`. Each
+/// session's transcript is read once: it is the slow part.
+fn rows_of(cfg: &Config, only: Option<&str>) -> Vec<crate::farm::Row> {
     let parents = parents();
     farm_of(cfg)
         .iter()
-        .map(|(s, p)| crate::farm::Row {
-            name: s.name.clone(),
-            kib: tree_kib(p.pid, &parents),
-            idle_secs: idle_secs(s, p),
-            state: if is_suspended(p) {
-                "suspended".to_string()
-            } else {
-                busy_reason(s, p).map_or("idle".into(), |r| format!("busy: {}", r))
-            },
+        .filter(|(s, _)| wanted(s, only))
+        .map(|(s, p)| {
+            let a = activity_of(s, p);
+            crate::farm::Row {
+                name: s.name.clone(),
+                kib: tree_kib(p.pid, &parents),
+                idle_secs: idle_secs_with(s, p, a.as_ref()),
+                state: if is_suspended(p) {
+                    "suspended".to_string()
+                } else {
+                    busy_reason_with(p, a.as_ref()).map_or("idle".into(), |r| format!("busy: {}", r))
+                },
+            }
         })
         .collect()
 }
 
 /// The rows of every host of the farm, this one's read here and the others'
 /// asked over ssh; a host that cannot be reached carries its error.
-pub fn farm_rows(cfg: &Config) -> Vec<(Option<String>, std::result::Result<Vec<crate::farm::Row>, String>)> {
-    let mine = rows_of(cfg);
+/// Only the rows of `only`, if given. The other hosts are asked all at
+/// once, while this one's rows are read.
+pub fn farm_rows(cfg: &Config, only: Option<&str>) -> Vec<(Option<String>, std::result::Result<Vec<crate::farm::Row>, String>)> {
     if cfg.hosts.is_empty() {
-        return vec![(None, Ok(mine))];
+        return vec![(None, Ok(rows_of(cfg, only)))];
     }
     let me = crate::farm::this_machine();
     let me = crate::farm::local_host(&cfg.hosts, &me).map(|h| h.name.clone());
-    let mut mine = Some(mine);
-    cfg.hosts
-        .iter()
-        .map(|h| {
-            let rows = if me.as_deref() == Some(h.name.as_str()) {
-                Ok(mine.take().unwrap_or_default())
-            } else {
-                crate::farm::capture_remote(&h.address, &["list".into(), "--rows".into()])
-                    .map(|t| crate::farm::parse_rows(&t))
-                    .map_err(|e| e.to_string())
-            };
-            (Some(h.name.clone()), rows)
-        })
-        .collect()
+    let mut args = vec!["list".to_string(), "--rows".to_string()];
+    if let Some(o) = only {
+        args.extend(["--only".to_string(), o.to_string()]);
+    }
+    std::thread::scope(|scope| {
+        let remote: Vec<_> = cfg
+            .hosts
+            .iter()
+            .filter(|h| me.as_deref() != Some(h.name.as_str()))
+            .map(|h| {
+                let args = &args;
+                (h.name.clone(), scope.spawn(move || {
+                    crate::farm::capture_remote(&h.address, args)
+                        .map(|t| crate::farm::parse_rows(&t))
+                        .map_err(|e| e.to_string())
+                }))
+            })
+            .collect();
+        let mut mine = Some(rows_of(cfg, only));
+        let mut remote: std::collections::HashMap<String, _> = remote.into_iter().collect();
+        cfg.hosts
+            .iter()
+            .map(|h| {
+                let rows = match remote.remove(&h.name) {
+                    Some(t) => t.join().unwrap_or_else(|_| Err("crashed".to_string())),
+                    None => Ok(mine.take().unwrap_or_default()),
+                };
+                (Some(h.name.clone()), rows)
+            })
+            .collect()
+    })
 }
 
 /// The last `last` exchanges of a session of this host, from its current
@@ -551,14 +589,14 @@ pub fn interrupt(name: &str) -> Result<()> {
 /// `ccfarm list`: the sessions of this host and, when the farm has
 /// several, those of every other host too, asked over ssh. `rows_only`
 /// prints this host's rows in the form hosts exchange.
-pub fn list(rows_only: bool) -> Result<()> {
+pub fn list(rows_only: bool, only: Option<&str>) -> Result<()> {
     let cfg = Config::load(None)?;
     if rows_only {
-        print!("{}", crate::farm::format_rows(&rows_of(&cfg)));
+        print!("{}", crate::farm::format_rows(&rows_of(&cfg, only)));
         return Ok(());
     }
     if cfg.hosts.is_empty() {
-        let mine = rows_of(&cfg);
+        let mine = rows_of(&cfg, None);
         if mine.is_empty() {
             println!("No sessions running.");
             return Ok(());
@@ -572,7 +610,7 @@ pub fn list(rows_only: bool) -> Result<()> {
     }
     println!("{:<44} {:>8} {:>7}  {:<10} {}", "SESSION", "MEMORY", "IDLE", "HOST", "STATE");
     let mut totals = Vec::new();
-    for (host, rows) in farm_rows(&cfg) {
+    for (host, rows) in farm_rows(&cfg, None) {
         let host = host.unwrap_or_default();
         let rows = match rows {
             Ok(r) => r,
@@ -1703,5 +1741,29 @@ mod tests {
         let msg = "hola qué tal, esto ya se envió";
         let s = format!("❯ {}\n\n● Respuesta\n{}", msg, screen(&["❯ "]));
         assert!(!unsent(&s, msg));
+    }
+}
+
+#[cfg(test)]
+mod only_tests {
+    use super::*;
+
+    #[test]
+    fn a_session_is_wanted_by_its_name_or_its_window_or_when_all_are() {
+        let s = crate::config::Session {
+            dir: "/tmp".into(),
+            name: "San Dámaso".into(),
+            window: "San_D_maso".into(),
+            model: None,
+            chrome: None,
+            auto_suspend: true,
+            host: None,
+            local: true,
+            prefer: None,
+        };
+        assert!(wanted(&s, None));
+        assert!(wanted(&s, Some("San Dámaso")));
+        assert!(wanted(&s, Some("San_D_maso")));
+        assert!(!wanted(&s, Some("San Manuel González")));
     }
 }
