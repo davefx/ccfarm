@@ -136,7 +136,8 @@ fn tools() -> Value {
               "name": name,
               "text": { "type": "string" },
               "wait_seconds": { "type": "integer", "minimum": 0, "maximum": MAX_WAIT },
-              "queue_if_busy": { "type": "boolean", "description": "Queue it if the session is busy, instead of refusing" } },
+              "queue_if_busy": { "type": "boolean", "description": "Queue it if the session is busy, instead of refusing" },
+              "force": { "type": "boolean", "description": "Queue it even if the session's queue is full (implies queue_if_busy)" } },
             "required": ["name", "text"] } },
         { "name": "get_task", "description": "The reply to a message sent earlier, waiting up to wait_seconds for it.",
           "inputSchema": { "type": "object", "properties": {
@@ -371,7 +372,8 @@ impl<F: Farm> Server<F> {
         if text.chars().count() > self.cfg.max_text_chars {
             return error_result(format!("the message is longer than {} characters", self.cfg.max_text_chars));
         }
-        let queue = args["queue_if_busy"].as_bool().unwrap_or(false);
+        let force = args["force"].as_bool().unwrap_or(false);
+        let queue = force || args["queue_if_busy"].as_bool().unwrap_or(false);
         let wait = args["wait_seconds"].as_u64().unwrap_or(self.cfg.default_wait_seconds).min(MAX_WAIT);
         self.audit("send_message", &name, &text);
 
@@ -388,8 +390,8 @@ impl<F: Farm> Server<F> {
         if pending > 0 && !queue {
             return error_result(format!("'{}' has a message of ours still running; ask for it with get_task, or use queue_if_busy", name));
         }
-        if pending >= 3 {
-            return error_result(format!("'{}' already has 3 messages queued", name));
+        if pending >= self.cfg.max_queued && !force {
+            return error_result(format!("'{}' already has {} messages queued; send it with force to queue it anyway", name, pending));
         }
         if !self.rate_ok(&name) {
             return error_result(format!("too many messages to '{}' in the last minute", name));
@@ -908,12 +910,14 @@ mod tests {
         f.answer = Some(("Beta".into(), answered("uno", "Hecho uno.", 1001, true), 1100));
         let mut s = server(f);
         s.cfg.max_sends_per_minute = 10;
+        s.cfg.max_queued = 3;
         for t in ["uno", "dos", "tres"] {
             let (err, text) = call(&mut s, "send_message", json!({"name":"Beta","text":t,"queue_if_busy":true,"wait_seconds":0}));
             assert!(!err && text.starts_with("status: running"), "{}", text);
         }
         let (err, text) = call(&mut s, "send_message", json!({"name":"Beta","text":"cuatro","queue_if_busy":true,"wait_seconds":0}));
         assert!(err && text.contains("3 messages queued"), "{}", text);
+        assert!(text.contains("force"), "the refusal says how to send it anyway: {}", text);
         // "uno" is answered later; nobody asks for it with get_task.
         s.farm.clock.set(1200);
         let (err, text) = call(&mut s, "send_message", json!({"name":"Beta","text":"cuatro","queue_if_busy":true,"wait_seconds":0}));
@@ -921,6 +925,26 @@ mod tests {
         let (_, text) = call(&mut s, "get_session", json!({"name":"Beta"}));
         assert!(!text.contains("\"uno\""), "{}", text);
         assert!(text.contains("\"dos\""), "{}", text);
+    }
+
+    #[test]
+    fn many_messages_can_be_queued_and_force_goes_past_a_full_queue() {
+        let mut f = Fake::new();
+        f.states.insert("Beta".into(), "busy".into());
+        let mut s = server(f);
+        s.cfg.max_sends_per_minute = 100;
+        // The default queue holds far more than 3.
+        for i in 0..20 {
+            let (err, text) = call(&mut s, "send_message", json!({"name":"Beta","text":format!("m{}", i),"queue_if_busy":true,"wait_seconds":0}));
+            assert!(!err, "message {}: {}", i, text);
+        }
+        let (err, text) = call(&mut s, "send_message", json!({"name":"Beta","text":"m20","queue_if_busy":true,"wait_seconds":0}));
+        assert!(err && text.contains("20 messages queued"), "{}", text);
+        assert_eq!(s.farm.sent.len(), 20);
+        // force sends it anyway, and also implies queueing on a busy session.
+        let (err, text) = call(&mut s, "send_message", json!({"name":"Beta","text":"m20","force":true,"wait_seconds":0}));
+        assert!(!err && text.starts_with("status: running"), "{}", text);
+        assert_eq!(s.farm.sent.len(), 21);
     }
 
     #[test]

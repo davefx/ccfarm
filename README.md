@@ -389,8 +389,9 @@ Its tools:
 | `interrupt_session` | Stops the turn a session is running, as pressing Escape |
 
 A message is refused when the session is waiting for an answer on its
-screen, stopped, or busy (unless `queue_if_busy` is set; then it is queued,
-three at most), and when it is empty or too long. A session takes at most
+screen, stopped, or busy (unless `queue_if_busy` is set; then it is queued, up to
+`max_queued` pending per session, 20 by default; `force` queues it even
+past that), and when it is empty or too long. A session takes at most
 one message of ours at a time. Replies come from the session's transcript:
 the text Claude wrote, without the tool calls, which are only counted.
 Answering permission prompts is deliberately not possible.
@@ -409,6 +410,7 @@ max_response_chars = 4000    # longer replies are cut
 default_wait_seconds = 0     # send_message waits this long for the reply by default
 max_text_chars = 8000
 max_sends_per_minute = 6     # per session
+max_queued = 20              # pending messages per session; send_message's force goes past it
 
 [[session]]
 path = "~/private"

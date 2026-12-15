@@ -71,6 +71,8 @@ pub struct McpCfg {
     pub max_text_chars: usize,
     /// Messages per session and minute.
     pub max_sends_per_minute: usize,
+    /// Messages of ours a session may have pending at once; `force` goes past it.
+    pub max_queued: usize,
 }
 
 impl Default for McpCfg {
@@ -81,6 +83,7 @@ impl Default for McpCfg {
             default_wait_seconds: 0,
             max_text_chars: 8000,
             max_sends_per_minute: 6,
+            max_queued: 20,
         }
     }
 }
@@ -396,6 +399,7 @@ chrome = false
         assert_eq!(c.mcp.max_response_chars, 100);
         assert_eq!(c.mcp.default_wait_seconds, 0);
         assert_eq!(c.mcp.max_text_chars, 8000);
+        assert_eq!(c.mcp.max_queued, 20);
         assert_eq!(c.mcp_sessions(), vec!["a".to_string()]);
         let all: Config = toml::from_str("[[session]]\npath = \"/tmp\"\nname = \"x\"\n").unwrap();
         assert_eq!(all.mcp_sessions(), vec!["x".to_string()]);
