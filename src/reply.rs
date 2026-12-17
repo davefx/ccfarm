@@ -135,7 +135,12 @@ pub fn answer_to<'a>(all: &'a [Exchange], prompt: &str, since: u64) -> Option<&'
     // Typed into a terminal, line breaks may arrive as spaces: compare
     // the words only.
     let needle = words(prompt);
-    all.iter().find(|e| e.at.map_or(false, |t| t >= since) && words(&e.prompt).contains(&needle))
+    // A long message went as a file: the session saw a line with its ref.
+    let by_ref = crate::longmsg::needs_file(prompt).then(|| format!("ref {})", crate::longmsg::key(prompt)));
+    all.iter().find(|e| {
+        e.at.map_or(false, |t| t >= since)
+            && (words(&e.prompt).contains(&needle) || by_ref.as_ref().map_or(false, |r| e.prompt.contains(r.as_str())))
+    })
 }
 
 /// `s` with every run of whitespace made one space, trimmed.
@@ -158,6 +163,17 @@ mod tests {
         r#"{"type":"assistant","timestamp":"2026-12-10T09:44:10Z","message":{"stop_reason":"end_turn","content":[{"type":"text","text":"Hecho: redirige."}]}}"#,
         r#"{"type":"user","timestamp":"2026-12-10T10:00:00Z","isMeta":true,"message":{"content":"<command-name>/clear</command-name>"}}"#,
     ];
+
+    #[test]
+    fn a_long_message_that_went_as_a_file_is_matched_by_its_ref() {
+        let long = "punto uno\npunto dos ".to_string() + &"x".repeat(3000);
+        let p = std::path::Path::new("/s/messages/1-k.txt");
+        let typed = format!("[ccfarm: header] {}", crate::longmsg::pointer(p, &long, true));
+        let ex = Exchange { prompt: typed, reply: "Hecho.".into(), at: Some(2000), ..Default::default() };
+        let all = vec![ex];
+        assert_eq!(answer_to(&all, &long, 1000).map(|e| e.reply.as_str()), Some("Hecho."));
+        assert!(answer_to(&all, "otro mensaje distinto", 1000).is_none());
+    }
 
     #[test]
     fn one_exchange_with_its_text_and_tools() {

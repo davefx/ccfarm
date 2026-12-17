@@ -17,6 +17,7 @@ mod mcp;
 mod reply;
 mod stuck;
 mod leftovers;
+mod longmsg;
 mod moving;
 mod suspend;
 mod tmux;

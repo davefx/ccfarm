@@ -1317,6 +1317,23 @@ fn from_header(sender: &str) -> String {
     )
 }
 
+/// What gets typed into the session: the message, after a header naming
+/// the sending session unless `as_user`. A long or multi-line message is
+/// saved whole in a file in `dir` and only a line pointing at it is typed.
+fn compose(sender: Option<&str>, text: &str, as_user: bool, dir: &std::path::Path) -> Result<String> {
+    let body = if crate::longmsg::needs_file(text) {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+        let path = crate::longmsg::store(dir, text, nanos)?;
+        crate::longmsg::pointer(&path, text, as_user)
+    } else {
+        text.to_string()
+    };
+    Ok(match sender {
+        Some(c) if !as_user => format!("{} {}", from_header(c), body),
+        _ => body,
+    })
+}
+
 /// How long `send` waits to report a delivery before leaving the message
 /// queued: a sender must never be held up by a busy session.
 const SEND_WAIT: Duration = Duration::from_secs(4);
@@ -1333,10 +1350,9 @@ pub fn send(name: &str, text: &str, as_user: bool, from: Option<&str>) -> Result
     if sender.as_deref().map_or(false, |c| config::sanitize_window(c) == s.window) {
         bail!("'{}' is this very session", s.name);
     }
-    let text = match sender {
-        Some(c) if !as_user => format!("{} {}", from_header(&c), text),
-        _ => text.to_string(),
-    };
+    let dir = crate::longmsg::dir();
+    crate::longmsg::purge(&dir, crate::longmsg::KEEP);
+    let text = compose(sender.as_deref(), text, as_user, &dir)?;
     if is_suspended(p) {
         tmux::respawn_pane(&p.window_id, &crate::keepalive_command(s))?;
         println!("{}: restored.", s.name);
@@ -1744,6 +1760,29 @@ mod tests {
     fn empty_box_or_dim_placeholder_is_no_draft() {
         assert!(!super::draft(&boxed("\x1b[39m❯\u{a0}")));
         assert!(!super::draft(&boxed("\x1b[39m❯\u{a0}\x1b[2mTry \"fix typecheck errors\"\x1b[0m")));
+    }
+
+    #[test]
+    fn a_short_message_is_typed_as_it_is_and_a_long_one_points_to_its_file() {
+        let d = std::env::temp_dir().join(format!("ccfarm-compose-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(super::compose(None, "hola", false, &d).unwrap(), "hola");
+        let short = super::compose(Some("Habeas"), "hola", false, &d).unwrap();
+        assert!(short.starts_with("[ccfarm: message from the session \"Habeas\"") && short.ends_with(" hola"), "{}", short);
+        assert!(!d.exists(), "no file for a short message");
+
+        let long = "Lista:\n- uno\n- dos\n".to_string() + &"y".repeat(4000);
+        let typed = super::compose(Some("Habeas"), &long, false, &d).unwrap();
+        assert!(typed.starts_with("[ccfarm: message from the session \"Habeas\""), "{}", typed);
+        assert!(!typed.contains('\n') && typed.len() < 600, "{}", typed);
+        let files: Vec<_> = std::fs::read_dir(&d).unwrap().flatten().map(|e| e.path()).collect();
+        assert_eq!(files.len(), 1);
+        assert!(typed.contains(&files[0].display().to_string()));
+        assert_eq!(std::fs::read_to_string(&files[0]).unwrap(), long, "the file holds the message alone, line breaks kept");
+
+        let mine = super::compose(Some("Habeas"), &long, true, &d).unwrap();
+        assert!(mine.starts_with("[ccfarm: your user's message is long"), "{}", mine);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
