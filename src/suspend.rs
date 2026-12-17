@@ -1559,7 +1559,7 @@ fn type_in(target: &str, text: &str) -> Result<()> {
         }
     }
     if !already {
-        tmux::send_literal(target, &text.replace(['\r', '\n'], " "))?;
+        tmux::paste_literal(target, &text.replace(['\r', '\n'], " "))?;
         std::thread::sleep(Duration::from_millis(300 + (text.len() as u64 / 10).min(1200)));
         tmux::send_enter(target)?;
     }

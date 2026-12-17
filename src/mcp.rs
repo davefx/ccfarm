@@ -369,7 +369,7 @@ impl<F: Farm> Server<F> {
         if text.is_empty() {
             return error_result("the message is empty");
         }
-        if text.chars().count() > self.cfg.max_text_chars {
+        if self.cfg.max_text_chars > 0 && text.chars().count() > self.cfg.max_text_chars {
             return error_result(format!("the message is longer than {} characters", self.cfg.max_text_chars));
         }
         let force = args["force"].as_bool().unwrap_or(false);
@@ -576,12 +576,33 @@ fn run_self(args: &[&str]) -> Result<String, String> {
     }
 }
 
+/// `run_self`, writing `input` to its standard input.
+fn run_self_with_input(args: &[&str], input: &str) -> Result<String, String> {
+    use std::io::Write;
+    let mut child = std::process::Command::new(crate::paths::self_exe())
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    child.stdin.take().expect("piped stdin").write_all(input.as_bytes()).map_err(|e| e.to_string())?;
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if err.is_empty() { "failed".into() } else { err })
+    }
+}
+
 impl Farm for RealFarm {
     fn rows(&mut self, only: Option<&str>) -> Vec<(Option<String>, Result<Vec<Row>, String>)> {
         crate::suspend::farm_rows(&self.cfg, only)
     }
     fn send(&mut self, name: &str, text: &str) -> Result<String, String> {
-        run_self(&["send", name, text, "--as-user"])
+        // On standard input: a command line has a length limit.
+        run_self_with_input(&["send", name, "-", "--as-user"], text)
     }
     fn exchanges(&mut self, name: &str, last: usize) -> Result<Vec<Exchange>, String> {
         let out = run_self(&["reply", name, "--last", &last.to_string()])?;
@@ -948,11 +969,22 @@ mod tests {
     }
 
     #[test]
+    fn by_default_a_message_of_any_length_goes_through() {
+        let mut s = server(Fake::new());
+        let long = "x".repeat(200_000);
+        let (err, text) = call(&mut s, "send_message", json!({"name":"alpha","text":long,"wait_seconds":0}));
+        assert!(!err, "{}", text);
+        assert_eq!(s.farm.sent[0].1.len(), 200_000);
+    }
+
+    #[test]
     fn empty_long_and_too_frequent_messages_are_refused() {
         let mut s = server(Fake::new());
         assert!(call(&mut s, "send_message", json!({"name":"alpha","text":"  "})).0);
         let long = "x".repeat(8001);
+        s.cfg.max_text_chars = 8000;
         assert!(call(&mut s, "send_message", json!({"name":"alpha","text":long})).0);
+        s.cfg.max_text_chars = 0;
         s.cfg.max_sends_per_minute = 1;
         let (err, _) = call(&mut s, "send_message", json!({"name":"Beta","text":"1","queue_if_busy":true,"wait_seconds":0}));
         assert!(!err);

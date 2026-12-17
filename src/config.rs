@@ -67,7 +67,7 @@ pub struct McpCfg {
     pub max_response_chars: usize,
     /// How long `send_message` waits for the reply before handing back a task.
     pub default_wait_seconds: u64,
-    /// The longest message it accepts.
+    /// The longest message it accepts; 0, the default, means no limit.
     pub max_text_chars: usize,
     /// Messages per session and minute.
     pub max_sends_per_minute: usize,
@@ -81,7 +81,7 @@ impl Default for McpCfg {
             expose: Vec::new(),
             max_response_chars: 4000,
             default_wait_seconds: 0,
-            max_text_chars: 8000,
+            max_text_chars: 0,
             max_sends_per_minute: 6,
             max_queued: 20,
         }
@@ -398,7 +398,7 @@ chrome = false
         .unwrap();
         assert_eq!(c.mcp.max_response_chars, 100);
         assert_eq!(c.mcp.default_wait_seconds, 0);
-        assert_eq!(c.mcp.max_text_chars, 8000);
+        assert_eq!(c.mcp.max_text_chars, 0, "no limit by default");
         assert_eq!(c.mcp.max_queued, 20);
         assert_eq!(c.mcp_sessions(), vec!["a".to_string()]);
         let all: Config = toml::from_str("[[session]]\npath = \"/tmp\"\nname = \"x\"\n").unwrap();

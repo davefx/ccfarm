@@ -169,7 +169,8 @@ enum Cmd {
     /// Sent from another session, the message says who it comes from
     Send {
         name: String,
-        text: String,
+        /// The message; "-" or nothing reads it from standard input, with no length limit
+        text: Option<String>,
         /// Relaying the user's own words: do not mark the sending session
         #[arg(long)]
         as_user: bool,
@@ -311,16 +312,19 @@ fn execute(cmd: Cmd) -> Result<()> {
         Cmd::Keep { key } => suspend::keep(&key),
         Cmd::Memwatch => suspend::memwatch(),
         Cmd::Send { name, text, as_user, from } => {
+            let text = message_text(text, std::io::stdin().lock())?;
             if let Some(cfg) = Config::load(None).ok().filter(|c| !c.hosts.is_empty()) {
                 let (_, remote) = farm::partition(&cfg, std::slice::from_ref(&name));
                 if let Some((_, address, _)) = remote.first() {
-                    let mut args = vec!["send".to_string(), name.clone(), text.clone()];
+                    // The text goes on ssh's standard input: a command line
+                    // has a length limit, stdin has none.
+                    let mut args = vec!["send".to_string(), name.clone(), "-".to_string()];
                     if as_user {
                         args.push("--as-user".into());
                     } else if let Some(f) = from.or_else(suspend::caller_name) {
                         args.extend(["--from".to_string(), f]);
                     }
-                    return farm::forward(address, &args);
+                    return farm::forward_with_input(address, &args, &text);
                 }
             }
             suspend::send(&name, &text, as_user, from.as_deref())
@@ -721,9 +725,35 @@ fn doctor() -> Result<()> {
     Ok(())
 }
 
+/// The text of `ccfarm send`: the argument, or standard input when it is
+/// "-" or missing (for messages too long for a command line).
+fn message_text(text: Option<String>, mut stdin: impl std::io::Read) -> Result<String> {
+    let text = match text {
+        Some(t) if t != "-" => t,
+        _ => {
+            let mut s = String::new();
+            stdin.read_to_string(&mut s)?;
+            s.trim_end_matches(['\n', '\r']).to_string()
+        }
+    };
+    if text.trim().is_empty() {
+        anyhow::bail!("the message is empty");
+    }
+    Ok(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_message_comes_from_stdin_when_it_is_dash_or_missing() {
+        assert_eq!(message_text(Some("hola".into()), &b"ignored"[..]).unwrap(), "hola");
+        let long = "x".repeat(300_000);
+        assert_eq!(message_text(Some("-".into()), long.as_bytes()).unwrap(), long);
+        assert_eq!(message_text(None, &b"desde stdin\n"[..]).unwrap(), "desde stdin");
+        assert!(message_text(None, &b"  \n"[..]).is_err());
+    }
 
     fn session(chrome: Option<bool>) -> Session {
         Session {

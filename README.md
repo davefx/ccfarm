@@ -233,7 +233,7 @@ window; the conversation is already on disk. Restoring resumes it by id.
 | `ccfarm leftovers` | What each session has left running: background shells, processes detached from it (test servers, headless browsers…) and docker containers of its folder, with their age and the key `keep` takes |
 | `ccfarm keep <key>` | Never ask about that leftover again (one that must stay up) |
 | `ccfarm restart <name>... [--fork]` | Suspends sessions and starts them again, resuming their conversation (busy ones left alone unless `--force`). `--fork` resumes a copy of it instead: same history, new session id, which reloads what Claude Code ties to the id, such as the tool list a claude.ai connector gave the conversation when it first loaded it (restarting alone, or reconnecting the connector, does not refresh it) |
-| `ccfarm send <name> "<text>"` | Gives a session an order, waking it up first if needed; from another session, it says who sends it (`--as-user` to relay your words). A busy session gets it queued: `send` returns within a few seconds either way |
+| `ccfarm send <name> "<text>"` | Gives a session an order, waking it up first if needed; from another session, it says who sends it (`--as-user` to relay your words). A busy session gets it queued: `send` returns within a few seconds either way. No length limit: with `-` as the text (or none) it is read from standard input, e.g. `ccfarm send <name> - <<'EOF'`, and it is typed in as a paste |
 
 Busy sessions are left alone unless you pass `--force`, and a session
 never suspends itself. Busy means any of:
@@ -408,7 +408,7 @@ its lines go compressed to `mcp-audit.log.gz`: read everything with
 expose = ["api", "web"]      # sessions it may reach; empty or absent: all
 max_response_chars = 4000    # longer replies are cut
 default_wait_seconds = 0     # send_message waits this long for the reply by default
-max_text_chars = 8000
+max_text_chars = 0           # longest message accepted; 0 (default): no limit
 max_sends_per_minute = 6     # per session
 max_queued = 20              # pending messages per session; send_message's force goes past it
 

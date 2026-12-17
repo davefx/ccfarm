@@ -129,8 +129,26 @@ pub fn panes_full(session: &str) -> Vec<Pane> {
 }
 
 /// Types `text` as is (no key names) into `target`.
-pub fn send_literal(target: &str, text: &str) -> Result<()> {
-    run(&["send-keys", "-t", target, "-l", text]).map(|_| ())
+/// Types `text` into `target` as a paste, whatever its length: it goes
+/// through a tmux buffer loaded from standard input, since send-keys
+/// refuses anything over about 16 KB and argv has its own limit.
+pub fn paste_literal(target: &str, text: &str) -> Result<()> {
+    use std::io::Write;
+    let buffer = format!("ccfarm-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+    let mut child = tmux()
+        .args(["load-buffer", "-b", &buffer, "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child.stdin.take().expect("piped stdin").write_all(text.as_bytes())?;
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        bail!("tmux load-buffer: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    // -p: as a bracketed paste when the program asked for it (Claude Code
+    // does); -d: the buffer goes away once pasted.
+    run(&["paste-buffer", "-d", "-p", "-b", &buffer, "-t", target]).map(|_| ())
 }
 
 pub fn send_enter(target: &str) -> Result<()> {
@@ -367,6 +385,26 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
         }
         false
+    }
+
+    /// tmux refuses a send-keys longer than about 16 KB ("command too
+    /// long"): a long message must still arrive whole.
+    #[test]
+    fn a_long_text_arrives_whole() {
+        let tmp = std::env::temp_dir().join(format!("ccfarm-paste-{}", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        let cmd = format!("stty raw -echo; cat > {}", tmp.display());
+        new_session_detached("paste", "w", &std::env::temp_dir(), &cmd).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let text: String = (0..100_000).map(|i| char::from(b'a' + (i % 26) as u8)).collect::<String>() + "ñ";
+        paste_literal("paste:w", &text).unwrap();
+        let ok = wait_until(10, || std::fs::read_to_string(&tmp).map_or(false, |t| t.chars().count() >= text.chars().count()));
+        let got = std::fs::read_to_string(&tmp).unwrap_or_default();
+        // Only its own session: the tests share one tmux server.
+        let _ = run(&["kill-session", "-t", "paste"]);
+        let _ = std::fs::remove_file(&tmp);
+        assert!(ok, "got {} of {} characters", got.chars().count(), text.chars().count());
+        assert_eq!(got, text);
     }
 
     /// A session that exits cleanly closes its window, and the tab
