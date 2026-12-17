@@ -475,6 +475,17 @@ Anthropic changes the wording of its messages, it will stop detecting them.
 It does not reconnect when the message says another device took over the
 session, so as not to steal it back.
 
+To keep from typing where it should not, it trusts the session file
+(`~/.claude/sessions/<pid>.json`, which carries `bridgeSessionId` while
+Remote Control is on) over the screen when there is one, only reads what
+came after the last `/remote-control` typed (an old disconnect still on
+screen was already answered), and waits while the session is mid-turn or
+waiting for an answer. After typing the command it checks how the session
+ended up: it closes the menu if `/remote-control` opened it, and logs
+whether Remote Control is on. A Remote Control menu left open on two passes
+in a row (it blocks queued messages) is closed with Esc, which leaves Remote
+Control as it was.
+
 ## Environment variables
 
 | Variable | Effect |

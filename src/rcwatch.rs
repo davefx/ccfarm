@@ -1,5 +1,5 @@
 use crate::{paths, tmux};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 /// Claude Code messages that signal a failure recoverable with
@@ -23,14 +23,114 @@ const SKIP: &[&str] = &[
     "remote control not started here",
 ];
 
+/// The command, as Claude Code echoes it in the conversation once typed.
+const ECHO: &str = "❯ /remote-control";
+
 fn contains_any(text: &str, needles: &[&str]) -> bool {
     needles.iter().any(|n| text.contains(n))
 }
 
+/// What a pane needs.
+#[derive(Debug)]
+pub enum Step {
+    Nothing,
+    /// Disconnected, but Claude Code is mid-turn or waiting for an answer:
+    /// typing now would land in the middle of it.
+    Busy,
+    TakenOver,
+    Reconnect,
+    /// The /remote-control menu is open; while it is, nothing can be typed
+    /// in (queued messages included).
+    MenuOpen,
+}
+
+/// The /remote-control menu is on screen.
+fn menu_open(screen: &str) -> bool {
+    screen.contains("Disconnect this session") && screen.to_lowercase().contains("esc to close")
+}
+
+/// Claude Code is mid-turn or waits for an answer on screen.
+fn busy_on_screen(screen: &str) -> bool {
+    crate::stuck::awaiting(screen).is_some()
+        || screen.lines().filter(|l| !l.trim().is_empty()).rev().take(6).any(|l| l.contains("esc to interrupt"))
+}
+
+/// Decides what the pane needs from its screen and, when known, whether its
+/// session file says Remote Control is on. Only what came after the last
+/// /remote-control typed counts: an old disconnect still on screen above
+/// it was already answered, and retyping the command would open the menu
+/// on a session that is connected.
+fn step(screen: &str, active: Option<bool>) -> Step {
+    if menu_open(screen) {
+        return Step::MenuOpen;
+    }
+    if active == Some(true) {
+        return Step::Nothing;
+    }
+    let tail = screen.rfind(ECHO).map_or(screen, |i| &screen[i + ECHO.len()..]).to_lowercase();
+    if !contains_any(&tail, FAILURE) {
+        return Step::Nothing;
+    }
+    if contains_any(&tail, SKIP) {
+        return Step::TakenOver;
+    }
+    if busy_on_screen(screen) {
+        return Step::Busy;
+    }
+    Step::Reconnect
+}
+
+/// Whether a Claude Code session file (~/.claude/sessions/<pid>.json) says
+/// Remote Control is on: it carries the bridge session only while it is.
+fn bridge_active(json: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(json)
+        .ok()
+        .and_then(|v| v.get("bridgeSessionId")?.as_str().map(|s| !s.is_empty()))
+        .unwrap_or(false)
+}
+
+/// Remote Control state of the Claude Code running under `pid`, from its
+/// session file; None when there is no such file to go by.
+fn rc_active(pid: u32, parents: &HashMap<u32, u32>) -> Option<bool> {
+    let dir = paths::home().join(".claude/sessions");
+    let mut stack = vec![pid];
+    while let Some(p) = stack.pop() {
+        if let Ok(json) = std::fs::read_to_string(dir.join(format!("{}.json", p))) {
+            return Some(bridge_active(&json));
+        }
+        stack.extend(parents.iter().filter(|(_, pp)| **pp == p).map(|(c, _)| *c));
+    }
+    None
+}
+
+/// After typing /remote-control, checks the pane ends up as it should: no
+/// menu left open, and Remote Control on. Says how it went.
+fn verify(window: &str, pid: u32) -> String {
+    std::thread::sleep(Duration::from_secs(10));
+    let mut closed = false;
+    if tmux::capture_pane(window, 0).map_or(false, |s| menu_open(&s)) {
+        tmux::send_escape(window);
+        closed = true;
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    let still_menu = tmux::capture_pane(window, 0).map_or(false, |s| menu_open(&s));
+    let state = match rc_active(pid, &crate::suspend::parents()) {
+        Some(true) => "Remote Control is on",
+        Some(false) => "Remote Control is STILL OFF",
+        None => "no session file to confirm it",
+    };
+    format!(
+        "{}{}{}",
+        state,
+        if closed { "; closed the menu it opened" } else { "" },
+        if still_menu { "; the menu is STILL OPEN" } else { "" }
+    )
+}
+
 /// WARNING: this is a heuristic. Claude Code does not publish the Remote
 /// Control state in a way that is readable from outside, so the pane text
-/// is what gets read. If Anthropic changes the wording, detection stops
-/// working.
+/// is read, together with the session file where there is one. If
+/// Anthropic changes the wording, detection stops working.
 pub fn run(session: &str) {
     let interval = std::env::var("CCFARM_RC_INTERVAL")
         .ok()
@@ -45,37 +145,121 @@ pub fn run(session: &str) {
     println!("[rc-watch] Watching '{}' every {}s.", session, interval);
 
     let mut last: HashMap<String, Instant> = HashMap::new();
+    // Panes whose menu was open on the previous pass, and panes already
+    // reported as taken over (said once, not every pass).
+    let mut menus: HashSet<String> = HashSet::new();
+    let mut told: HashSet<String> = HashSet::new();
 
     loop {
         std::thread::sleep(Duration::from_secs(interval));
         if !tmux::has_session(session) {
             continue;
         }
+        let parents = crate::suspend::parents();
+        let mut menus_now = HashSet::new();
 
-        for pane in tmux::panes(session) {
-            // Pane sitting at the shell: there is nothing to reconnect.
-            if matches!(pane.command.as_str(), "bash" | "sh" | "zsh" | "fish") {
+        for pane in tmux::panes_full(session) {
+            if matches!(pane.window_name.as_str(), "rc-watch" | "mem-watch") {
                 continue;
             }
-            let text = match tmux::capture_pane(&pane.id, 120) {
-                Some(t) => t.to_lowercase(),
-                None => continue,
-            };
-            if !contains_any(&text, FAILURE) {
-                continue;
+            let id = pane.window_id.clone();
+            let Some(screen) = tmux::capture_pane(&id, 120) else { continue };
+            let s = step(&screen, rc_active(pane.pid, &parents));
+            if !matches!(s, Step::TakenOver) {
+                told.remove(&id);
             }
-            if contains_any(&text, SKIP) {
-                println!("[rc-watch] {}: another device took it over; not reconnecting.", pane.id);
-                continue;
-            }
-            if let Some(t) = last.get(&pane.id) {
-                if t.elapsed() < Duration::from_secs(cooldown) {
-                    continue;
+            match s {
+                Step::Nothing | Step::Busy => {}
+                Step::TakenOver => {
+                    if told.insert(id.clone()) {
+                        println!("[rc-watch] {}: another device took it over; not reconnecting.", pane.window_name);
+                    }
+                }
+                Step::MenuOpen => {
+                    // Open on two passes in a row: nobody is using it, and
+                    // it blocks the session. Esc closes it and leaves
+                    // Remote Control as it is.
+                    if menus.contains(&id) {
+                        tmux::send_escape(&id);
+                        println!("[rc-watch] {}: closed the Remote Control menu left open.", pane.window_name);
+                    } else {
+                        menus_now.insert(id);
+                    }
+                }
+                Step::Reconnect => {
+                    if last.get(&id).map_or(false, |t| t.elapsed() < Duration::from_secs(cooldown)) {
+                        continue;
+                    }
+                    println!("[rc-watch] {}: reactivating Remote Control.", pane.window_name);
+                    tmux::send_keys(&id, "/remote-control");
+                    last.insert(id.clone(), Instant::now());
+                    println!("[rc-watch] {}: {}.", pane.window_name, verify(&id, pane.pid));
                 }
             }
-            println!("[rc-watch] {}: reactivating Remote Control.", pane.id);
-            tmux::send_keys(&pane.id, "/remote-control");
-            last.insert(pane.id.clone(), Instant::now());
         }
+        menus = menus_now;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PROMPT: &str = "──────\n❯ \n──────\n  ⏵⏵ auto mode on (shift+tab to cycle)\n";
+
+    #[test]
+    fn a_disconnect_already_answered_with_remote_control_is_not_retyped() {
+        let screen = format!(
+            "● hecho\n∷ Remote Control disconnected — Couldn't reconnect to your Remote Control session. — run /remote-control to reconnect\n❯ /remote-control\n{}",
+            PROMPT
+        );
+        assert!(matches!(step(&screen, None), Step::Nothing));
+    }
+
+    #[test]
+    fn a_fresh_disconnect_at_a_free_prompt_is_reconnected() {
+        let screen = format!(
+            "● hecho\n∷ Remote Control disconnected — run /remote-control to reconnect\n{}",
+            PROMPT
+        );
+        assert!(matches!(step(&screen, None), Step::Reconnect));
+        assert!(matches!(step(&screen, Some(false)), Step::Reconnect));
+    }
+
+    #[test]
+    fn a_session_whose_state_says_connected_is_left_alone() {
+        let screen = format!("∷ Remote Control disconnected — run /remote-control to reconnect\n{}", PROMPT);
+        assert!(matches!(step(&screen, Some(true)), Step::Nothing));
+    }
+
+    #[test]
+    fn a_busy_session_is_not_typed_into() {
+        let screen = "∷ Remote Control disconnected — run /remote-control to reconnect\n· Roosting… (4s)\n──────\n❯ \n──────\n  ⏵⏵ auto mode on · esc to interrupt\n";
+        assert!(matches!(step(screen, None), Step::Busy));
+    }
+
+    #[test]
+    fn a_session_taken_over_by_another_device_is_not_stolen_back() {
+        let screen = format!(
+            "∷ Remote Control disconnected — run /remote-control to reconnect\n❯ /remote-control\n∷ Remote Control disconnected — another connection took over this session (code 4090) — run /remote-control to reconnect\n{}",
+            PROMPT
+        );
+        assert!(matches!(step(&screen, Some(false)), Step::TakenOver));
+    }
+
+    #[test]
+    fn the_remote_control_menu_left_open_is_noticed() {
+        let screen = "  Remote Control\n\n  This session is available in the Claude mobile app.\n\n    Disconnect this session\n    Show QR code\n  ❯ Continue\n\n  ↑/↓ to navigate · enter to select · esc to close\n";
+        assert!(matches!(step(screen, Some(true)), Step::MenuOpen));
+        assert!(menu_open(screen));
+        assert!(!menu_open(PROMPT));
+    }
+
+    #[test]
+    fn the_session_file_tells_whether_remote_control_is_on() {
+        assert!(bridge_active(r#"{"pid":1,"bridgeSessionId":"session_01abc"}"#));
+        assert!(!bridge_active(r#"{"pid":1}"#));
+        assert!(!bridge_active(r#"{"pid":1,"bridgeSessionId":""}"#));
+        assert!(!bridge_active("not json"));
     }
 }

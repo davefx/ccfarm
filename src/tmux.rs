@@ -66,34 +66,6 @@ pub fn windows(session: &str) -> Vec<String> {
     .unwrap_or_default()
 }
 
-pub struct PaneInfo {
-    pub id: String,
-    pub command: String,
-}
-
-pub fn panes(session: &str) -> Vec<PaneInfo> {
-    run(&[
-        "list-panes",
-        "-s",
-        "-t",
-        &format!("={}", session),
-        "-F",
-        "#{pane_id}|#{pane_current_command}",
-    ])
-    .map(|s| {
-        s.lines()
-            .filter_map(|l| {
-                let mut it = l.splitn(2, '|');
-                Some(PaneInfo {
-                    id: it.next()?.into(),
-                    command: it.next().unwrap_or("").into(),
-                })
-            })
-            .collect()
-    })
-    .unwrap_or_default()
-}
-
 /// One window of the farm (they all have a single pane).
 #[derive(Clone)]
 pub struct Pane {

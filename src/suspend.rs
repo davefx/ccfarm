@@ -386,7 +386,7 @@ fn activity_of(s: &Session, p: &Pane) -> Option<transcripts::Activity> {
 }
 
 /// Parent of every process, from /proc.
-fn parents() -> HashMap<u32, u32> {
+pub(crate) fn parents() -> HashMap<u32, u32> {
     let mut map = HashMap::new();
     let Ok(dir) = std::fs::read_dir("/proc") else { return map };
     for e in dir.flatten() {
