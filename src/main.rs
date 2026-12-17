@@ -223,7 +223,11 @@ enum Cmd {
     Memwatch,
     /// (internal) Remote Control watcher
     #[command(hide = true)]
-    Rcwatch,
+    Rcwatch {
+        /// Say once what it would do with each window, doing nothing
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 /// Sends the command for the named sessions that live on other hosts to
@@ -374,7 +378,11 @@ fn execute(cmd: Cmd) -> Result<()> {
             let chrome = if chrome { Some(true) } else if no_chrome { Some(false) } else { None };
             keepalive::run(&dir, &name, model.as_deref(), chrome)
         }
-        Cmd::Rcwatch => {
+        Cmd::Rcwatch { dry_run: true } => {
+            rcwatch::dry_run(&tmux_session());
+            Ok(())
+        }
+        Cmd::Rcwatch { dry_run: false } => {
             rcwatch::run(&tmux_session());
             Ok(())
         }

@@ -44,9 +44,13 @@ pub enum Step {
     MenuOpen,
 }
 
-/// The /remote-control menu is on screen.
+/// The /remote-control menu is on screen: its key hints are the last line,
+/// with its "Disconnect this session" entry just above. The same words
+/// quoted higher up in a conversation do not count.
 fn menu_open(screen: &str) -> bool {
-    screen.contains("Disconnect this session") && screen.to_lowercase().contains("esc to close")
+    let lines: Vec<&str> = screen.lines().filter(|l| !l.trim().is_empty()).rev().take(12).collect();
+    lines.first().map_or(false, |l| l.to_lowercase().contains("esc to close"))
+        && lines.iter().any(|l| l.trim().trim_start_matches('❯').trim() == "Disconnect this session")
 }
 
 /// Claude Code is mid-turn or waits for an answer on screen.
@@ -67,7 +71,17 @@ fn step(screen: &str, active: Option<bool>) -> Step {
     if active == Some(true) {
         return Step::Nothing;
     }
-    let tail = screen.rfind(ECHO).map_or(screen, |i| &screen[i + ECHO.len()..]).to_lowercase();
+    // Claude Code's own status lines start with '∷' and the command it
+    // echoes with '❯' at the margin; the same words quoted in a reply or a
+    // tool's output do not count.
+    let lines: Vec<&str> = screen.lines().collect();
+    let after = lines.iter().rposition(|l| l.trim_end() == ECHO).map_or(0, |i| i + 1);
+    let tail = lines[after..]
+        .iter()
+        .filter(|l| l.trim_start().starts_with('∷'))
+        .map(|l| l.to_lowercase())
+        .collect::<Vec<_>>()
+        .join("\n");
     if !contains_any(&tail, FAILURE) {
         return Step::Nothing;
     }
@@ -125,6 +139,16 @@ fn verify(window: &str, pid: u32) -> String {
         if closed { "; closed the menu it opened" } else { "" },
         if still_menu { "; the menu is STILL OPEN" } else { "" }
     )
+}
+
+/// What run would do with each window right now, without doing it.
+pub fn dry_run(session: &str) {
+    let parents = crate::suspend::parents();
+    for pane in tmux::panes_full(session) {
+        let Some(screen) = tmux::capture_pane(&pane.window_id, 120) else { continue };
+        let active = rc_active(pane.pid, &parents);
+        println!("{:<45} rc={:<5} {:?}", pane.window_name, active.map_or("?".into(), |a| a.to_string()), step(&screen, active));
+    }
 }
 
 /// WARNING: this is a heuristic. Claude Code does not publish the Remote
@@ -261,5 +285,24 @@ mod tests {
         assert!(!bridge_active(r#"{"pid":1}"#));
         assert!(!bridge_active(r#"{"pid":1,"bridgeSessionId":""}"#));
         assert!(!bridge_active("not json"));
+    }
+
+    #[test]
+    fn the_menu_quoted_in_the_conversation_is_not_the_menu() {
+        let screen = format!(
+            "● En pantalla estaba:\n    Disconnect this session\n  ↑/↓ to navigate · enter to select · esc to close\n● Lo he cerrado.\n{}",
+            PROMPT
+        );
+        assert!(!menu_open(&screen));
+        assert!(matches!(step(&screen, None), Step::Nothing));
+    }
+
+    #[test]
+    fn a_disconnect_quoted_in_the_conversation_is_not_a_disconnect() {
+        let screen = format!(
+            "  ⎿  ∷ Remote Control disconnected — run /remote-control to reconnect\n● El mensaje decía «run /remote-control to reconnect».\n{}",
+            PROMPT
+        );
+        assert!(matches!(step(&screen, Some(false)), Step::Nothing));
     }
 }
