@@ -12,6 +12,7 @@ mod farm;
 mod keepalive;
 mod outbox;
 mod paths;
+mod prompt;
 mod rcwatch;
 mod mcp;
 mod reply;
@@ -211,6 +212,19 @@ enum Cmd {
     /// (internal) Cuts the turn a session is running, as Escape does
     #[command(hide = true)]
     Interrupt { name: String },
+    /// The question a session waits on, as JSON (null if none)
+    Prompt { name: String },
+    /// Answer the question a session waits on with one of its options
+    Answer {
+        name: String,
+        /// Number of the option, as `prompt` gives it
+        #[arg(long)]
+        option: u32,
+        /// The question's fingerprint, as `prompt` gives it: the answer goes
+        /// only if that question is still the one on screen
+        #[arg(long)]
+        expect: String,
+    },
     /// (internal) Waiting screen of a suspended session
     #[command(hide = true)]
     Parked { name: String },
@@ -246,6 +260,13 @@ fn elsewhere(names: &[String], cmd: &str, flags: &[&str]) -> Result<Vec<String>>
         }
     }
     Ok(local)
+}
+
+/// The address of the host `name` lives on, if it is not this one.
+fn remote_host(name: &str) -> Option<String> {
+    let cfg = Config::load(None).ok().filter(|c| !c.hosts.is_empty())?;
+    let (_, remote) = farm::partition(&cfg, &[name.to_string()]);
+    remote.into_iter().next().map(|(_, address, _)| address)
 }
 
 fn tmux_session() -> String {
@@ -366,6 +387,14 @@ fn execute(cmd: Cmd) -> Result<()> {
             let local = elsewhere(std::slice::from_ref(&name), "interrupt", &[])?;
             local.first().map_or(Ok(()), |n| suspend::interrupt(n))
         }
+        Cmd::Prompt { name } => match remote_host(&name) {
+            Some(address) => farm::forward(&address, &["prompt".into(), name]),
+            None => suspend::prompt(&name),
+        },
+        Cmd::Answer { name, option, expect } => match remote_host(&name) {
+            Some(address) => farm::forward(&address, &["answer".into(), "--option".into(), option.to_string(), "--expect".into(), expect, name]),
+            None => suspend::answer(&name, option, &expect),
+        },
         Cmd::Kill => kill(),
         Cmd::Edit => edit(),
         Cmd::Doctor => doctor(),

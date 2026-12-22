@@ -591,6 +591,58 @@ pub fn exchanges_since(name: &str, since: u64) -> Result<Vec<crate::reply::Excha
 }
 
 /// Cuts the turn a session of this host is running, as Escape does.
+/// The question `name` waits on, as JSON (null if none): what
+/// `ccfarm prompt` prints for the MCP server.
+pub fn prompt(name: &str) -> Result<()> {
+    let farm = farm()?;
+    let (_, p) = pick(&farm, name)?;
+    let q = if is_suspended(p) { None } else { tmux::capture_pane(&p.window_id, 200).as_deref().and_then(crate::prompt::parse) };
+    println!("{}", serde_json::to_string(&q)?);
+    Ok(())
+}
+
+/// Picks `option` in the question `name` waits on, if it is still the one
+/// `expect` names, and checks the question went away.
+pub fn answer(name: &str, option: u32, expect: &str) -> Result<()> {
+    let farm = farm()?;
+    let (s, p) = pick(&farm, name)?;
+    if is_suspended(p) {
+        bail!("'{}' is suspended: it waits on no question", s.name);
+    }
+    let screen = tmux::capture_pane(&p.window_id, 200).unwrap_or_default();
+    let keys = crate::prompt::plan(&screen, option, expect).map_err(|e| anyhow::anyhow!("'{}': {}", s.name, e))?;
+    let label = crate::prompt::parse(&screen).and_then(|q| q.options.into_iter().find(|o| o.number == option)).map(|o| o.label).unwrap_or_default();
+    for k in keys {
+        tmux::send_key(&p.window_id, k)?;
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    // How it ended up: the question must be gone.
+    let mut now = None;
+    for _ in 0..10 {
+        std::thread::sleep(Duration::from_millis(500));
+        let screen = tmux::capture_pane(&p.window_id, 200).unwrap_or_default();
+        match crate::prompt::parse(&screen) {
+            Some(q) if q.fingerprint == expect => continue,
+            q => {
+                now = Some(q);
+                break;
+            }
+        }
+    }
+    let Some(next) = now else {
+        bail!("'{}': option {} was sent, but the question is still on its screen", s.name, option);
+    };
+    let state = match next {
+        Some(q) => format!("it now waits on another question: {}", q.text.lines().last().unwrap_or("")),
+        None => match busy_reason(s, p) {
+            Some(why) => format!("it is {}", why),
+            None => "it is free".into(),
+        },
+    };
+    println!("{}: answered {} ({}); {}.", s.name, option, label, state);
+    Ok(())
+}
+
 pub fn interrupt(name: &str) -> Result<()> {
     let farm = farm()?;
     let (s, p) = pick(&farm, name)?;

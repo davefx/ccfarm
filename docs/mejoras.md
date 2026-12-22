@@ -2,7 +2,8 @@
 
 ## Responder desde el conector MCP a una sesión que espera en pantalla
 
-*Anotada el 22-dic-2026, a petición de David.*
+*Anotada el 22-dic-2026, a petición de David. Hecha el mismo día (`get_session` enseña la
+pregunta y `answer_prompt` la contesta). Falta la respuesta con texto libre.*
 
 Ahora, cuando una sesión espera una respuesta en su pantalla (un aviso de permisos, una
 pregunta con opciones o la confianza en una carpeta), el conector MCP solo dice que está

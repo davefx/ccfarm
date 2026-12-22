@@ -382,11 +382,12 @@ Its tools:
 | Tool | What it does |
 |---|---|
 | `list_sessions` | Every session, its state (idle, busy, waiting for an answer on its screen, suspended, stopped) and host |
-| `get_session` | One session's state, the message of ours still running there, and its last exchanges |
+| `get_session` | One session's state, the message of ours still running there, and its last exchanges; when it waits for an answer on its screen, the question, its numbered options and a `question_id` |
 | `send_message` | Sends a message and returns at once with a `task_id`, so the next call (to another session, say) does not wait; with `wait_seconds` (50 at most) it waits that long for the reply first |
 | `get_task` | The reply to that message, waiting up to `wait_seconds` for it |
 | `get_transcript` | The last exchanges of a session, as plain text |
 | `interrupt_session` | Stops the turn a session is running, as pressing Escape |
+| `answer_prompt` | Answers the question a session waits on (a permission prompt, a question with options, the folder trust check) with one of its options |
 
 A message is refused when the session is waiting for an answer on its
 screen, stopped, or busy (unless `queue_if_busy` is set; then it is queued, up to
@@ -394,7 +395,14 @@ screen, stopped, or busy (unless `queue_if_busy` is set; then it is queued, up t
 past that), and when it is empty or too long. A session takes at most
 one message of ours at a time. Replies come from the session's transcript:
 the text Claude wrote, without the tool calls, which are only counted.
-Answering permission prompts is deliberately not possible.
+A question waiting on a session's screen is answered with `answer_prompt`,
+and only that way: the option goes only if the question on screen is still
+the one `question_id` names (a fingerprint of its text and options), and
+afterwards it checks the question went away and says how the session is
+left. Its description tells the client to use it only when the user asked
+for that answer. Answers with free text ("Type something") are not
+supported yet. From the shell, the same is `ccfarm prompt <name>` (the
+question as JSON) and `ccfarm answer <name> --option N --expect <id>`.
 
 Tasks are kept in `~/.local/state/ccfarm/tasks.json` for a day, so they
 survive the server being started again; every call is logged in

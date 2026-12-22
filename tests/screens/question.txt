@@ -1,0 +1,13 @@
+● Necesito saber cómo quieres el despliegue.
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ☐ Despliegue
+
+ ¿Despliego ahora o espero a mañana?
+
+ ❯ 1. Ahora
+      Despliega en cuanto pasen las pruebas.
+   2. Mañana
+      Lo deja preparado para mañana a primera hora.
+   3. Type something.
+
+ Enter to select · ↑/↓ to navigate · Esc to cancel

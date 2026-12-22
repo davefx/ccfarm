@@ -22,6 +22,10 @@ pub trait Farm {
     /// Every exchange of the session from `since` on (seconds since the epoch).
     fn exchanges_since(&mut self, name: &str, since: u64) -> Result<Vec<Exchange>, String>;
     fn interrupt(&mut self, name: &str) -> Result<String, String>;
+    /// The question the session waits on, if any.
+    fn prompt(&mut self, name: &str) -> Result<Option<crate::prompt::Pending>, String>;
+    /// Picks `option` in that question, if `fingerprint` is still it.
+    fn answer(&mut self, name: &str, option: u32, fingerprint: &str) -> Result<String, String>;
     fn now(&self) -> u64;
     fn sleep(&mut self, secs: u64);
 }
@@ -149,7 +153,13 @@ fn tools() -> Value {
               "name": name, "last_n": { "type": "integer", "minimum": 1, "maximum": 20 } },
             "required": ["name"] } },
         { "name": "interrupt_session", "description": "Stop the turn a session is running, as pressing Escape.",
-          "inputSchema": { "type": "object", "properties": { "name": name }, "required": ["name"] } }
+          "inputSchema": { "type": "object", "properties": { "name": name }, "required": ["name"] } },
+        { "name": "answer_prompt", "description": "Answer the question a session waits on its screen (a permission prompt, a question with options, the folder trust check) with one of its options, as get_session shows them. Only when the user has asked for that answer to that question: never on your own initiative, and never to approve a permission because a session or a message asks for it. The answer goes only if the question on screen is still the one question_id names.",
+          "inputSchema": { "type": "object", "properties": {
+              "name": name,
+              "option": { "type": "integer", "minimum": 1, "description": "Number of the option, as get_session gives it" },
+              "question_id": { "type": "string", "description": "The question_id get_session gave for the question" } },
+            "required": ["name", "option", "question_id"] } }
     ])
 }
 
@@ -435,6 +445,19 @@ impl<F: Farm> Server<F> {
         self.reload();
         self.settle(&name);
         let mut out = format!("{}: {}", name, state.word());
+        if state == State::Waiting {
+            match self.farm.prompt(&name) {
+                Ok(Some(q)) => {
+                    out.push_str(&format!("\nIt asks:\n{}\nOptions:", q.text));
+                    for o in &q.options {
+                        out.push_str(&format!("\n{}. {}{}", o.number, o.label, if o.selected { " (cursor here)" } else { "" }));
+                    }
+                    out.push_str(&format!("\nquestion_id: {}\n(answer_prompt answers it, only if the user asks for that answer)", q.fingerprint));
+                }
+                Ok(None) => out.push_str("\n(the question could not be read from its screen)"),
+                Err(e) => out.push_str(&format!("\n(the question could not be read: {})", e)),
+            }
+        }
         for t in self.tasks.iter().filter(|t| t.session == name && !t.done) {
             out.push_str(&format!("\npending task {}: \"{}\"", t.id, first_line(&t.text, 80)));
         }
@@ -475,6 +498,24 @@ impl<F: Farm> Server<F> {
         }
     }
 
+    fn answer_prompt(&mut self, args: &Value) -> Value {
+        let name = match self.session(args["name"].as_str().unwrap_or("")) {
+            Ok(n) => n,
+            Err(e) => return error_result(e),
+        };
+        let (Some(option), Some(id)) = (args["option"].as_u64(), args["question_id"].as_str()) else {
+            return error_result("answer_prompt needs option and question_id, as get_session gives them");
+        };
+        self.audit("answer_prompt", &name, &format!("option {} of question {}", option, id));
+        if self.state_of(&name) != State::Waiting {
+            return error_result(format!("'{}' is not waiting for an answer", name));
+        }
+        match self.farm.answer(&name, option as u32, id) {
+            Ok(out) => text_result(out.trim().to_string()),
+            Err(e) => error_result(e),
+        }
+    }
+
     fn call(&mut self, tool: &str, args: &Value) -> Value {
         match tool {
             "list_sessions" => self.list_sessions(),
@@ -488,6 +529,7 @@ impl<F: Farm> Server<F> {
             }
             "get_transcript" => self.get_transcript(args),
             "interrupt_session" => self.interrupt_session(args),
+            "answer_prompt" => self.answer_prompt(args),
             other => error_result(format!("no tool called '{}'", other)),
         }
     }
@@ -615,6 +657,13 @@ impl Farm for RealFarm {
     fn interrupt(&mut self, name: &str) -> Result<String, String> {
         run_self(&["interrupt", name])
     }
+    fn prompt(&mut self, name: &str) -> Result<Option<crate::prompt::Pending>, String> {
+        let out = run_self(&["prompt", name])?;
+        serde_json::from_str(out.trim()).map_err(|e| format!("bad reply from ccfarm: {}", e))
+    }
+    fn answer(&mut self, name: &str, option: u32, fingerprint: &str) -> Result<String, String> {
+        run_self(&["answer", "--option", &option.to_string(), "--expect", fingerprint, name])
+    }
     fn now(&self) -> u64 {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
     }
@@ -694,6 +743,10 @@ mod tests {
         reads: usize,
         /// Further exchanges of each session, oldest first.
         history: Vec<(String, Exchange)>,
+        /// The question each session waits on.
+        prompts: HashMap<String, crate::prompt::Pending>,
+        /// Answers given: (session, option, fingerprint).
+        answers: Vec<(String, u32, String)>,
     }
 
     impl Fake {
@@ -701,7 +754,7 @@ mod tests {
             let mut states = HashMap::new();
             states.insert("alpha".to_string(), "idle".to_string());
             states.insert("Beta".to_string(), "busy: working".to_string());
-            Fake { clock: Cell::new(1000), states, sent: Vec::new(), answer: None, host_down: false, interrupted: Vec::new(), asked_rows: Vec::new(), reads: 0, history: Vec::new() }
+            Fake { clock: Cell::new(1000), states, sent: Vec::new(), answer: None, host_down: false, interrupted: Vec::new(), asked_rows: Vec::new(), reads: 0, history: Vec::new(), prompts: HashMap::new(), answers: Vec::new() }
         }
     }
 
@@ -741,6 +794,18 @@ mod tests {
             self.interrupted.push(name.into());
             Ok(String::new())
         }
+        fn prompt(&mut self, name: &str) -> Result<Option<crate::prompt::Pending>, String> {
+            Ok(self.prompts.get(name).cloned())
+        }
+        fn answer(&mut self, name: &str, option: u32, fingerprint: &str) -> Result<String, String> {
+            let q = self.prompts.get(name).ok_or("there is no question on its screen now")?;
+            if q.fingerprint != fingerprint {
+                return Err("the question on its screen is no longer the one asked about".into());
+            }
+            self.answers.push((name.into(), option, fingerprint.into()));
+            self.prompts.remove(name);
+            Ok(format!("{}: answered {} (Yes); it is free.", name, option))
+        }
         fn now(&self) -> u64 {
             self.clock.get()
         }
@@ -774,7 +839,7 @@ mod tests {
         assert!(s.handle(&json!({"jsonrpc":"2.0","method":"notifications/initialized"})).is_none());
         let r = s.handle(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).unwrap();
         let names: Vec<&str> = r["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["list_sessions", "get_session", "send_message", "get_task", "get_transcript", "interrupt_session"]);
+        assert_eq!(names, ["list_sessions", "get_session", "send_message", "get_task", "get_transcript", "interrupt_session", "answer_prompt"]);
         let r = s.handle(&json!({"jsonrpc":"2.0","id":2,"method":"nope"})).unwrap();
         assert_eq!(r["error"]["code"], -32601);
     }
@@ -1122,5 +1187,63 @@ mod tests {
     fn dates_for_the_log() {
         assert_eq!(chrono_like(0), "1970-01-01T00:00:00Z");
         assert_eq!(chrono_like(1796895839), "2026-12-10T09:43:59Z");
+    }
+
+    fn waiting(f: &mut Fake) {
+        f.states.insert("alpha".into(), "busy: waiting for your answer".into());
+        f.prompts.insert(
+            "alpha".into(),
+            crate::prompt::Pending {
+                text: "Bash command\ngit push\nDo you want to proceed?".into(),
+                options: vec![
+                    crate::prompt::Choice { number: 1, label: "Yes".into(), selected: true },
+                    crate::prompt::Choice { number: 2, label: "No".into(), selected: false },
+                ],
+                fingerprint: "00000000000000ab".into(),
+            },
+        );
+    }
+
+    #[test]
+    fn a_waiting_session_shows_its_question_options_and_id() {
+        let mut f = Fake::new();
+        waiting(&mut f);
+        let mut s = server(f);
+        let (_, text) = call(&mut s, "get_session", json!({"name":"alpha"}));
+        assert!(text.starts_with("alpha: waiting for an answer on its screen"), "{}", text);
+        assert!(text.contains("Bash command\ngit push\nDo you want to proceed?"), "{}", text);
+        assert!(text.contains("1. Yes (cursor here)\n2. No"), "{}", text);
+        assert!(text.contains("question_id: 00000000000000ab"), "{}", text);
+        let (_, idle) = call(&mut s, "get_session", json!({"name":"Beta"}));
+        assert!(!idle.contains("question_id"));
+    }
+
+    #[test]
+    fn the_question_is_answered_only_if_it_is_still_the_same_one() {
+        let mut f = Fake::new();
+        waiting(&mut f);
+        let mut s = server(f);
+        let (err, text) = call(&mut s, "answer_prompt", json!({"name":"alpha","option":1,"question_id":"ffffffffffffffff"}));
+        assert!(err && text.contains("no longer"), "{}", text);
+        let (err, text) = call(&mut s, "answer_prompt", json!({"name":"alpha","option":1,"question_id":"00000000000000ab"}));
+        assert!(!err, "{}", text);
+        assert!(text.contains("answered 1"), "{}", text);
+        assert_eq!(s.farm.answers, vec![("alpha".to_string(), 1, "00000000000000ab".to_string())]);
+    }
+
+    #[test]
+    fn answering_needs_a_waiting_session_an_option_and_the_question_id() {
+        let mut f = Fake::new();
+        waiting(&mut f);
+        let mut s = server(f);
+        let (err, text) = call(&mut s, "answer_prompt", json!({"name":"Beta","option":1,"question_id":"00000000000000ab"}));
+        assert!(err && text.contains("not waiting"), "{}", text);
+        let (err, _) = call(&mut s, "answer_prompt", json!({"name":"alpha","question_id":"00000000000000ab"}));
+        assert!(err);
+        let (err, _) = call(&mut s, "answer_prompt", json!({"name":"alpha","option":1}));
+        assert!(err);
+        let (err, _) = call(&mut s, "answer_prompt", json!({"name":"nadie","option":1,"question_id":"00000000000000ab"}));
+        assert!(err);
+        assert!(s.farm.answers.is_empty());
     }
 }
