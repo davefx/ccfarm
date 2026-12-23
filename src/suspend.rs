@@ -754,12 +754,16 @@ fn park(s: &Session, p: &Pane, parents: &HashMap<u32, u32>) -> Result<u64> {
 
 /// Suspended sessions are remembered on disk, so that after a reboot `up`
 /// starts them suspended again instead of loading every one.
-fn mark_path(window: &str) -> std::path::PathBuf {
-    crate::paths::state_dir().join("suspended").join(window)
+fn mark_path(root: &std::path::Path, window: &str) -> std::path::PathBuf {
+    root.join("suspended").join(window)
 }
 
 pub fn mark(window: &str, suspended: bool) {
-    let path = mark_path(window);
+    mark_at(&crate::paths::state_dir(), window, suspended)
+}
+
+fn mark_at(root: &std::path::Path, window: &str, suspended: bool) {
+    let path = mark_path(root, window);
     if suspended {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -771,7 +775,22 @@ pub fn mark(window: &str, suspended: bool) {
 }
 
 pub fn was_suspended(window: &str) -> bool {
-    mark_path(window).exists()
+    was_suspended_at(&crate::paths::state_dir(), window)
+}
+
+fn was_suspended_at(root: &std::path::Path, window: &str) -> bool {
+    mark_path(root, window).exists()
+}
+
+/// A session's claude is starting, however it was woken (`restore`, `send`,
+/// its outbox, `up`): it is no longer suspended, and a reboot must not bring
+/// it back suspended.
+pub fn awake(name: &str) {
+    awake_at(&crate::paths::state_dir(), name)
+}
+
+fn awake_at(root: &std::path::Path, name: &str) {
+    mark_at(root, &config::sanitize_window(name), false)
 }
 
 /// Windows of the farm that are suspended now, for `up` to open no tab.
@@ -1728,6 +1747,18 @@ pub fn parked(name: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::unsent;
+
+    #[test]
+    fn a_session_that_starts_is_no_longer_remembered_as_suspended() {
+        // Woken by `send` or by its outbox, not only by `restore`: after a
+        // reboot, `up` must start it awake.
+        let root = std::env::temp_dir().join(format!("ccfarm-mark-{}", std::process::id()));
+        super::mark_at(&root, "Ema_s_-_App", true);
+        assert!(super::was_suspended_at(&root, "Ema_s_-_App"));
+        super::awake_at(&root, "Emaús - App");
+        assert!(!super::was_suspended_at(&root, "Ema_s_-_App"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn background_shells_count_while_the_conversation_is_live() {

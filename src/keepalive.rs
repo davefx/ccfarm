@@ -124,6 +124,8 @@ pub fn run(dir: &Path, name: &str, model: Option<&str>, chrome: Option<bool>) ->
         std::env::set_var("SSH_AUTH_SOCK", &link);
     }
 
+    crate::suspend::awake(name);
+
     let marker = marker(dir, name);
     let cwd = std::env::current_dir().unwrap_or_else(|_| dir.to_path_buf());
     let mut failed: Vec<String> = Vec::new();
