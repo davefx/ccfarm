@@ -67,8 +67,12 @@ enum Cmd {
     /// Attach to tmux, evicting the previous client
     #[command(alias = "a")]
     Attach {
-        /// Specific session to jump to
+        /// Specific session to jump to (on whichever host it lives: that
+        /// host opens it in a window on its desktop)
         name: Option<String>,
+        /// Open it in a window on this host's desktop, even when asked over ssh
+        #[arg(long)]
+        desktop: bool,
     },
     /// Show the state of the sessions, on every host of the farm
     #[command(alias = "ls")]
@@ -292,7 +296,7 @@ fn main() {
 fn execute(cmd: Cmd) -> Result<()> {
     match cmd {
         Cmd::Up { file, all, no_tabs } => up(file.as_deref(), all, !no_tabs),
-        Cmd::Attach { name } => attach(name.as_deref()),
+        Cmd::Attach { name, desktop } => attach(name.as_deref(), desktop),
         Cmd::List { rows, only } => suspend::list(rows, only.as_deref()),
         Cmd::Sync => farm::sync(&Config::load(None)?),
         Cmd::Move { mut args, force } => {
@@ -571,21 +575,58 @@ fn up(file: Option<&std::path::Path>, all: bool, tabs: bool) -> Result<()> {
 // ===================================================================
 // remaining subcommands
 // ===================================================================
-fn attach(name: Option<&str>) -> Result<()> {
+/// Where `ccfarm attach <name>` shows the session.
+#[derive(Debug, PartialEq)]
+enum Opening {
+    /// It lives on the host at this address: that host opens it on its
+    /// own desktop.
+    Forward(String),
+    /// A terminal window on this host's desktop.
+    Window,
+    /// Attached in the terminal ccfarm runs in.
+    Here,
+    /// A window was asked for and there is no desktop or terminal for it.
+    NoDesktop,
+}
+
+/// `remote`: the host the session lives on, if not this one; `desktop`:
+/// --desktop, a window here even when asked over ssh; `can_open`: this
+/// host has a desktop and a terminal to open a window with.
+fn how_to_attach(remote: Option<String>, desktop: bool, mode: ui::Mode, can_open: bool) -> Opening {
+    match remote {
+        Some(address) => Opening::Forward(address),
+        None if desktop && can_open => Opening::Window,
+        None if desktop => Opening::NoDesktop,
+        None if mode == ui::Mode::Gui && can_open => Opening::Window,
+        None => Opening::Here,
+    }
+}
+
+fn attach(name: Option<&str>, desktop: bool) -> Result<()> {
     let session = tmux_session();
+    if let Some(n) = name {
+        let term = ui::detect_terminal().filter(|_| ui::desktop());
+        match how_to_attach(remote_host(n), desktop, ui::mode(), term.is_some()) {
+            Opening::Forward(address) => {
+                return farm::forward(&address, &["attach".into(), "--desktop".into(), n.to_string()]);
+            }
+            Opening::NoDesktop => bail!("there is no desktop here to open '{}' on", n),
+            Opening::Window => {
+                if !tmux::has_session(&session) {
+                    bail!("there is no '{}' session running", session);
+                }
+                let tab = ui::Tab { title: n.to_string(), window: config::sanitize_window(n) };
+                ui::open_tabs(&term.unwrap_or_default(), &[tab]);
+                return Ok(());
+            }
+            Opening::Here => {}
+        }
+    }
     if !tmux::has_session(&session) {
         bail!("there is no '{}' session running", session);
     }
     if let Some(n) = name {
-        let w = config::sanitize_window(n);
-        if ui::mode() == ui::Mode::Gui {
-            if let Some(term) = ui::detect_terminal() {
-                let tab = ui::Tab { title: n.to_string(), window: w.clone() };
-                ui::open_tabs(&term, &[tab]);
-                return Ok(());
-            }
-        }
-        tmux::select_window(&session, &w);
+        tmux::select_window(&session, &config::sanitize_window(n));
     }
     // -d evicts the previous client: it takes over the session
     tmux::attach_exec(&session, true);
@@ -782,6 +823,25 @@ fn message_text(text: Option<String>, mut stdin: impl std::io::Read) -> Result<S
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_session_on_another_host_is_opened_by_that_host_on_its_desktop() {
+        assert_eq!(how_to_attach(Some("10.0.0.2".into()), false, ui::Mode::Tmux, true), Opening::Forward("10.0.0.2".into()));
+        assert_eq!(how_to_attach(Some("10.0.0.2".into()), true, ui::Mode::Gui, true), Opening::Forward("10.0.0.2".into()));
+    }
+
+    #[test]
+    fn a_local_session_opens_in_a_window_on_the_desktop_or_attaches_here() {
+        assert_eq!(how_to_attach(None, false, ui::Mode::Gui, true), Opening::Window);
+        assert_eq!(how_to_attach(None, false, ui::Mode::Tmux, true), Opening::Here);
+        assert_eq!(how_to_attach(None, false, ui::Mode::Gui, false), Opening::Here);
+    }
+
+    #[test]
+    fn asked_for_the_desktop_it_opens_a_window_even_over_ssh_or_says_why_not() {
+        assert_eq!(how_to_attach(None, true, ui::Mode::Tmux, true), Opening::Window);
+        assert_eq!(how_to_attach(None, true, ui::Mode::Tmux, false), Opening::NoDesktop);
+    }
+
     use super::*;
 
     #[test]
