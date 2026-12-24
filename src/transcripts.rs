@@ -268,6 +268,9 @@ fn is_message(line: &str) -> bool {
         && !(line.contains("<command-name>")
             || line.contains("<local-command-stdout>")
             || line.contains("\"isMeta\":true")
+            // A compaction summary: Claude Code may compact an idle
+            // conversation on its own, and nobody waits for an answer.
+            || line.contains("\"isCompactSummary\":true")
             || line.contains("[Request interrupted by user"))
 }
 
@@ -392,6 +395,26 @@ mod tests {
         assert!(!a.turn_open);
         let late = parse_stamp("2026-10-18T05:00:00Z").unwrap();
         assert!(activity(&f, late).pending_tasks.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_compaction_while_idle_leaves_no_turn_open() {
+        // Claude Code compacts an idle conversation on its own: the summary
+        // is a user record, but nobody is waiting for an answer to it.
+        let dir = std::env::temp_dir().join(format!("ccfarm-compact-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("t.jsonl");
+        let lines = [
+            r#"{"type":"user","timestamp":"2026-12-24T06:00:00Z","message":{"content":"revisa los plugins"}}"#,
+            r#"{"type":"assistant","timestamp":"2026-12-24T06:05:00Z","message":{"content":[{"type":"text","text":"Hecho."}],"stop_reason":"end_turn"}}"#,
+            r#"{"type":"user","timestamp":"2026-12-24T06:25:33Z","isCompactSummary":true,"message":{"content":"This session is being continued from a previous conversation"}}"#,
+            r#"{"type":"attachment","timestamp":"2026-12-24T06:25:33Z","attachment":{"type":"compact_file_reference"}}"#,
+            r#"{"type":"system","subtype":"informational","timestamp":"2026-12-24T06:25:33Z"}"#,
+        ];
+        std::fs::write(&f, lines.join("\n")).unwrap();
+        let a = activity(&f, SystemTime::UNIX_EPOCH);
+        assert!(!a.turn_open);
         std::fs::remove_dir_all(&dir).ok();
     }
 
