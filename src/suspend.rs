@@ -587,7 +587,7 @@ pub fn exchanges_since(name: &str, since: u64) -> Result<Vec<crate::reply::Excha
     let Some((id, _)) = transcripts::latest(&s.dir, &s.name, &[]) else { return Ok(Vec::new()) };
     let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(since);
     let lines = transcripts::lines_since(&transcripts::transcript_path(&s.dir, &id), when).unwrap_or_default();
-    Ok(crate::reply::exchanges(lines).into_iter().filter(|e| e.at.map_or(false, |t| t >= since)).collect())
+    Ok(crate::reply::from(crate::reply::exchanges(lines), since))
 }
 
 /// Cuts the turn a session of this host is running, as Escape does.

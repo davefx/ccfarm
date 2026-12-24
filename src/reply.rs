@@ -136,6 +136,13 @@ pub fn exchanges<I: IntoIterator<Item = S>, S: AsRef<str>>(lines: I) -> Vec<Exch
     out
 }
 
+/// The exchanges that took a message at `since` or later: begun then, or
+/// begun before but reading a message sent since (absorbed mid-turn).
+pub fn from(all: Vec<Exchange>, since: u64) -> Vec<Exchange> {
+    let after = |at: Option<u64>| at.map_or(false, |t| t >= since);
+    all.into_iter().filter(|e| after(e.at) || e.absorbed.iter().any(|(_, at)| after(*at))).collect()
+}
+
 /// "Edit ×3, Bash ×2": the tools of a turn, for a reply read aloud.
 pub fn tools_summary(tools: &[(String, usize)]) -> String {
     tools
@@ -269,6 +276,22 @@ mod tests {
         assert!(ex.done);
         // The first message is still answered by that same turn.
         assert!(answer_to(&all, "¿Qué tareas quedan?", since - 60).is_some());
+    }
+
+    #[test]
+    fn a_turn_begun_before_the_send_counts_if_it_took_the_message_after() {
+        let all = exchanges([
+            r#"{"type":"user","timestamp":"2026-12-23T15:19:15Z","message":{"content":"Mira el correo del servidor."}}"#,
+            r#"{"type":"assistant","timestamp":"2026-12-23T15:20:00Z","message":{"content":[{"type":"tool_use","name":"Bash"}],"stop_reason":"tool_use"}}"#,
+            r#"{"type":"attachment","timestamp":"2026-12-23T15:25:38Z","attachment":{"type":"queued_command","prompt":"La clave aún no está.","commandMode":"prompt"}}"#,
+            r#"{"type":"assistant","timestamp":"2026-12-23T15:27:00Z","message":{"content":[{"type":"text","text":"Entendido."}],"stop_reason":"end_turn"}}"#,
+            r#"{"type":"user","timestamp":"2026-12-23T15:10:00Z","message":{"content":"otra anterior"}}"#,
+        ]);
+        let since = 1798039506; // 2026-12-23T15:25:06Z
+        let kept = from(all, since);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].prompt, "Mira el correo del servidor.");
+        assert!(answer_to(&kept, "La clave aún no está.", since).is_some());
     }
 
     #[test]
