@@ -827,7 +827,7 @@ mod tests {
     }
 
     fn answered(prompt: &str, reply: &str, at: u64, done: bool) -> Exchange {
-        Exchange { prompt: prompt.into(), reply: reply.into(), tools: vec![("Edit".into(), 2)], at: Some(at), done }
+        Exchange { prompt: prompt.into(), reply: reply.into(), tools: vec![("Edit".into(), 2)], at: Some(at), done, ..Default::default() }
     }
 
     #[test]

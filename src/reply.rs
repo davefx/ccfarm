@@ -16,6 +16,10 @@ pub struct Exchange {
     pub at: Option<u64>,
     /// The turn closed: its last assistant record ended with `end_turn`.
     pub done: bool,
+    /// Messages sent while the turn ran, which Claude Code read within it
+    /// (the turn answers them too), with when each came in.
+    #[serde(default)]
+    pub absorbed: Vec<(String, Option<u64>)>,
 }
 
 /// The text of a user record that is a prompt, not a tool result, a slash
@@ -56,6 +60,23 @@ fn prompt_of(rec: &Value) -> Option<String> {
     Some(text)
 }
 
+/// A message typed while a turn ran, which Claude Code read within that
+/// turn: it leaves no user record, only a queued_command attachment.
+fn absorbed_of(rec: &Value) -> Option<String> {
+    let a = rec.get("attachment")?;
+    if a.get("type").and_then(Value::as_str) != Some("queued_command") {
+        return None;
+    }
+    if a.get("commandMode").and_then(Value::as_str).map_or(false, |m| m != "prompt") {
+        return None;
+    }
+    let text = a.get("prompt").and_then(Value::as_str)?;
+    if text.trim().is_empty() || text.trim_start().starts_with("<task-notification>") {
+        return None;
+    }
+    Some(text.to_string())
+}
+
 fn stamp(rec: &Value) -> Option<u64> {
     let t = crate::transcripts::parse_stamp(rec.get("timestamp")?.as_str()?)?;
     Some(t.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs())
@@ -74,6 +95,13 @@ pub fn exchanges<I: IntoIterator<Item = S>, S: AsRef<str>>(lines: I) -> Vec<Exch
             Some("user") => {
                 if let Some(prompt) = prompt_of(&rec) {
                     out.push(Exchange { prompt, at: stamp(&rec), ..Default::default() });
+                }
+            }
+            Some("attachment") => {
+                let Some(prompt) = absorbed_of(&rec) else { continue };
+                match out.last_mut().filter(|ex| !ex.done) {
+                    Some(ex) => ex.absorbed.push((prompt, stamp(&rec))),
+                    None => out.push(Exchange { prompt, at: stamp(&rec), ..Default::default() }),
                 }
             }
             Some("assistant") => {
@@ -137,10 +165,11 @@ pub fn answer_to<'a>(all: &'a [Exchange], prompt: &str, since: u64) -> Option<&'
     let needle = words(prompt);
     // A long message went as a file: the session saw a line with its ref.
     let by_ref = crate::longmsg::needs_file(prompt).then(|| format!("ref {})", crate::longmsg::key(prompt)));
-    all.iter().find(|e| {
-        e.at.map_or(false, |t| t >= since)
-            && (words(&e.prompt).contains(&needle) || by_ref.as_ref().map_or(false, |r| e.prompt.contains(r.as_str())))
-    })
+    let matches = |text: &str, at: Option<u64>| {
+        at.map_or(false, |t| t >= since)
+            && (words(text).contains(&needle) || by_ref.as_ref().map_or(false, |r| text.contains(r.as_str())))
+    };
+    all.iter().find(|e| matches(&e.prompt, e.at) || e.absorbed.iter().any(|(p, at)| matches(p, *at)))
 }
 
 /// `s` with every run of whitespace made one space, trimmed.
@@ -220,6 +249,36 @@ mod tests {
         assert_eq!(ex.len(), 1);
         assert_eq!(ex[0].reply, "Lanzados.\n\nPasan todos.");
         assert!(ex[0].done);
+    }
+
+    #[test]
+    fn a_message_absorbed_mid_turn_is_answered_by_the_turn_that_took_it() {
+        // Sent while the session was busy, Claude Code reads it within the
+        // running turn: no user record, only a queued_command attachment.
+        let all = exchanges([
+            r#"{"type":"user","timestamp":"2026-12-24T10:13:46Z","message":{"content":"¿Qué tareas quedan?"}}"#,
+            r#"{"type":"assistant","timestamp":"2026-12-24T10:13:50Z","message":{"content":[{"type":"tool_use","name":"Bash"}],"stop_reason":"tool_use"}}"#,
+            r#"{"type":"queue-operation","operation":"enqueue","timestamp":"2026-12-24T10:14:05Z","content":"Aclaración: solo la lista."}"#,
+            r#"{"type":"attachment","timestamp":"2026-12-24T10:14:05Z","attachment":{"type":"queued_command","prompt":"Aclaración: solo la lista.","commandMode":"prompt"}}"#,
+            r#"{"type":"assistant","timestamp":"2026-12-24T10:14:40Z","message":{"content":[{"type":"text","text":"Quedan 11 tareas."}],"stop_reason":"end_turn"}}"#,
+        ]);
+        assert_eq!(all.len(), 1);
+        let since = 1798107240; // 2026-12-24T10:14:00Z
+        let ex = answer_to(&all, "Aclaración: solo la lista.", since).expect("the absorbed message is found");
+        assert_eq!(ex.reply, "Quedan 11 tareas.");
+        assert!(ex.done);
+        // The first message is still answered by that same turn.
+        assert!(answer_to(&all, "¿Qué tareas quedan?", since - 60).is_some());
+    }
+
+    #[test]
+    fn a_task_notification_absorbed_mid_turn_is_not_a_message() {
+        let all = exchanges([
+            r#"{"type":"user","timestamp":"2026-12-24T10:13:46Z","message":{"content":"lanza los tests"}}"#,
+            r#"{"type":"attachment","timestamp":"2026-12-24T10:14:05Z","attachment":{"type":"queued_command","prompt":"<task-notification> <task-id>b1</task-id>","commandMode":"task-notification"}}"#,
+        ]);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].prompt, "lanza los tests");
     }
 
     #[test]
